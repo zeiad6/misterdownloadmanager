@@ -50,12 +50,16 @@
         <!-- A link shared to MDM, or a file's link handed over with its type: the sheet asks
              first (Add to Downloads, or Open in MDM Browser) and hands the chosen action to
              MainActivity with an explicit intent. It doesn't run the app itself, and the shared
-             text or validated address is all that travels on. -->
+             text or validated address is all that travels on. Its own affinity keeps the sheet's
+             task apart from MainActivity's: a second share of the same kind then starts the
+             sheet again instead of landing on the app's task (both shared the package's
+             affinity, and MainActivity, started into the sheet's task, became its top). -->
         <activity
             android:name=".ShareActivity"
             android:excludeFromRecents="true"
             android:exported="true"
             android:noHistory="true"
+            android:taskAffinity="${applicationId}.share"
             android:theme="@style/Theme.Mdm.Share">
             <!-- Share a link (a page's address, a text with links) to MDM. -->
             <intent-filter>
