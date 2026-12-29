@@ -54,7 +54,7 @@ impl Kind {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             // i18n: the phone's torrent files: a filter chip that shows only sound files (songs)
             Kind::Audio => crate::i18n::t("Audio"),

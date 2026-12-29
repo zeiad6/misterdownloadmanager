@@ -42,6 +42,7 @@ import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.AccessibilityDelegateCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -363,6 +364,13 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             setHintTextColor(k.muted)
             background = null
             imeOptions = EditorInfo.IME_ACTION_SEARCH
+            contentDescription = tr("Find in page")
+            setOnEditorActionListener { _, action, event ->
+                if (action == EditorInfo.IME_ACTION_SEARCH || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    BrowserTabs.current?.web?.findNext(true)
+                    true
+                } else false
+            }
             addTextChangedListener(object : android.text.TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
@@ -371,7 +379,9 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
                 }
             })
         }
-        findCount = k.label("", 14f, k.muted)
+        findCount = k.label("", 14f, k.muted).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         findBar.addView(findField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         findBar.addView(findCount)
         findBar.addView(k.iconButton(Glyph.Kind.UP, tr("Previous")) { BrowserTabs.current?.web?.findNext(false) })
@@ -390,7 +400,11 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             setPadding(k.dp(32), k.dp(32), k.dp(32), k.dp(32))
             visibility = View.GONE
             addView(ImageView(context).apply { setImageDrawable(Glyph(Glyph.Kind.WARN, k.muted, k.dp(72))) })
-            errorText = k.label("", 16f).apply { gravity = Gravity.CENTER; setPadding(0, k.dp(16), 0, k.dp(16)) }
+            errorText = k.label("", 16f).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, k.dp(16), 0, k.dp(16))
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
             addView(errorText)
             addView(pillButton(tr("Try again"), k.accent, k.onAccent) {
                 val t = BrowserTabs.current ?: return@pillButton
@@ -421,6 +435,7 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             minHeight = k.dp(48)
             elevation = k.dp(4).toFloat()
             visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setOnClickListener { video() }
         }
         content.addView(chip, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
@@ -434,6 +449,7 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             minimumHeight = k.dp(48)
             elevation = k.dp(6).toFloat()
             visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         content.addView(snack, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
             setMargins(k.dp(12), k.dp(12), k.dp(12), k.dp(12))
@@ -625,11 +641,24 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
         setTypeface(typeface, android.graphics.Typeface.BOLD)
         gravity = Gravity.CENTER
-        minHeight = k.dp(40)
+        minHeight = k.dp(48)
         minWidth = k.dp(48)
         setPaddingRelative(k.dp(24), k.dp(10), k.dp(24), k.dp(10))
-        background = k.ripple(k.round(fill, 20f), k.round(-1, 20f))
+        background = k.ripple(k.round(fill, 24f), k.round(-1, 24f))
         setOnClickListener { onClick() }
+    }
+
+    /** A row that switches something or picks one of several, so TalkBack says its role and state. */
+    @Suppress("DEPRECATION") // setChecked is the API that reports the state on every Android version.
+    private fun checkable(view: View, checked: Boolean, role: Class<*> = android.widget.Switch::class.java) {
+        ViewCompat.setAccessibilityDelegate(view, object : AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: androidx.core.view.accessibility.AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.setClassName(role.name)
+                info.setCheckable(true)
+                info.setChecked(checked)
+            }
+        })
     }
 
     /** The page's address as the bar shows it: without "https://", whole while edited. */
@@ -934,9 +963,10 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             setCompoundDrawablesRelativeWithIntrinsicBounds(Glyph(glyph, if (on) k.onAccent else k.text, k.dp(18)), null, null, null)
             compoundDrawablePadding = k.dp(6)
             gravity = Gravity.CENTER
-            minHeight = k.dp(40)
+            minHeight = k.dp(48)
+            isSelected = on
             setPaddingRelative(k.dp(14), k.dp(8), k.dp(14), k.dp(8))
-            background = k.ripple(k.round(if (on) k.accent else k.grid, 20f), k.round(-1, 20f))
+            background = k.ripple(k.round(if (on) k.accent else k.grid, 24f), k.round(-1, 24f))
             setOnClickListener { if (!on) { closeOverlay(); tabSwitcher(open) } }
         }
         segment.addView(seg(tr("Tabs"), !private, Glyph.Kind.TABS, false))
@@ -986,6 +1016,7 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
     private fun tabCard(t: BrowserTab): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val chosen = t === BrowserTabs.current
+        isSelected = chosen
         background = k.ripple(k.round(k.surface, 16f, if (chosen) k.accent else k.line), k.round(-1, 16f))
         setPadding(k.dp(2), k.dp(2), k.dp(2), k.dp(2))
         clipToOutline = true
@@ -1054,9 +1085,11 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
         fun header(s: String) = body.addView(k.label(s, 14f, k.accentText, bold = true).apply { setPaddingRelative(k.dp(16), k.dp(24), k.dp(16), k.dp(8)) }, k.matchWrap())
         // The app's own switch (phonekit's look).
         val sw = k.switchView(Browser.adBlock)
-        body.addView(k.row(Glyph.Kind.SHIELD, tr("Block ads and trackers"), tr("With the EasyList and EasyPrivacy lists. Each site's shield turns it off for that site."), sw) {
+        val adRow = k.row(Glyph.Kind.SHIELD, tr("Block ads and trackers"), tr("With the EasyList and EasyPrivacy lists. Each site's shield turns it off for that site."), sw) {
             Browser.set("adblock", if (Browser.adBlock) "0" else "1")
-        }, k.matchWrap())
+        }
+        checkable(adRow, Browser.adBlock)
+        body.addView(adRow, k.matchWrap())
         val updated = Browser.get("listsUpdated")?.toLongOrNull()
         val rules = Browser.get("listRules")
         val listsLine = when {
@@ -1075,14 +1108,20 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
         header(tr("Search engine"))
         for (e in Browser.engines) {
             val on = e.id == Browser.engine.id
-            body.addView(k.row(null, e.name, null, if (on) checkView() else null) {
+            val row = k.row(null, e.name, null, if (on) checkView() else null) {
                 Browser.set("search", e.id)
-            }.apply { if (on) contentDescription = "${e.name} ✓" }, k.matchWrap())
+            }
+            checkable(row, on, android.widget.RadioButton::class.java)
+            body.addView(row, k.matchWrap())
         }
         header(tr("Home page"))
         val custom = Browser.get("home").orEmpty()
-        body.addView(k.row(null, tr("The search engine's page"), Browser.engine.home, if (custom.isEmpty()) checkView() else null) { Browser.set("home", "") }, k.matchWrap())
-        body.addView(k.row(null, tr("An address"), custom.ifEmpty { null }, if (custom.isNotEmpty()) checkView() else null) { homeDialog(custom) }, k.matchWrap())
+        val engineHome = k.row(null, tr("The search engine's page"), Browser.engine.home, if (custom.isEmpty()) checkView() else null) { Browser.set("home", "") }
+        checkable(engineHome, custom.isEmpty(), android.widget.RadioButton::class.java)
+        body.addView(engineHome, k.matchWrap())
+        val customHome = k.row(null, tr("An address"), custom.ifEmpty { null }, if (custom.isNotEmpty()) checkView() else null) { homeDialog(custom) }
+        checkable(customHome, custom.isNotEmpty(), android.widget.RadioButton::class.java)
+        body.addView(customHome, k.matchWrap())
         header(tr("History"))
         body.addView(k.row(Glyph.Kind.HISTORY, tr("Clear history"), null) {
             Browser.History.clear()
@@ -1165,11 +1204,13 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
         return d
     }
 
-    private fun sheetRow(s: LinearLayout, glyph: Glyph.Kind, label: String, end: View? = null, action: () -> Unit) {
-        s.addView(k.row(glyph, label, null, end) {
+    private fun sheetRow(s: LinearLayout, glyph: Glyph.Kind, label: String, end: View? = null, action: () -> Unit): LinearLayout {
+        val row = k.row(glyph, label, null, end) {
             (s.tag as? Dialog)?.dismiss()
             action()
-        }, k.matchWrap())
+        }
+        s.addView(row, k.matchWrap())
+        return row
     }
 
     private fun menuSheet() {
@@ -1184,7 +1225,8 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
                 sheetRow(s, Glyph.Kind.SHARE, tr("Share")) { share(url, t?.title) }
                 sheetRow(s, Glyph.Kind.FIND, tr("Find in page")) { openFind() }
                 val sw = k.switchView(t?.desktop == true)
-                sheetRow(s, Glyph.Kind.DESKTOP, tr("Desktop site"), sw) { t?.let { it.useDesktop(!it.desktop) } }
+                val desktopRow = sheetRow(s, Glyph.Kind.DESKTOP, tr("Desktop site"), sw) { t?.let { it.useDesktop(!it.desktop) } }
+                checkable(desktopRow, t?.desktop == true)
                 sheetRow(s, Glyph.Kind.EXTERNAL, tr("Open in another app")) { openElsewhere(url) }
                 sheetRow(s, Glyph.Kind.COPY, tr("Copy address")) { copy(url) }
                 // MDM's Add link for the page's address, never where this edition doesn't download.
@@ -1216,12 +1258,14 @@ class BrowserActivity : AppCompatActivity(), TabScreen {
             }
             val up = Browser.shieldUp(host)
             val sw = k.switchView(up && Browser.adBlock, Browser.adBlock)
-            s.addView(k.row(if (up) Glyph.Kind.SHIELD else Glyph.Kind.SHIELD_OFF, tr("Block ads and trackers on this site"), null, sw) {
+            val siteRow = k.row(if (up) Glyph.Kind.SHIELD else Glyph.Kind.SHIELD_OFF, tr("Block ads and trackers on this site"), null, sw) {
                 if (!Browser.adBlock) { (s.tag as? Dialog)?.dismiss(); settingsPage(push = true); return@row }
                 Browser.setShield(host, !up)
                 (s.tag as? Dialog)?.dismiss()
                 t.web?.reload()
-            }, k.matchWrap())
+            }
+            checkable(siteRow, up && Browser.adBlock)
+            s.addView(siteRow, k.matchWrap())
             // No count before the lists are there: it would read as nothing to block.
             val blockedLine = if (Browser.adBlock && !Browser.Lists.ready) tr("Lists not downloaded yet") else tr("Ads and trackers blocked: {ads}", "ads" to t.blocked.get())
             s.addView(k.label(blockedLine, 16f).apply { setPaddingRelative(k.dp(24), k.dp(8), k.dp(24), 0) })

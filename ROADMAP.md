@@ -650,6 +650,42 @@ Everything below ships together, in version 0.6.0, the next release.
   stage it reached (native library, engine, interface, first frame), the screen waits 20 seconds
   at most, and a start that fails shows the stage, the last log lines and **Try again**, **Copy
   details** and **Share log**
+- ✅ Android: the bottom bar's five pages — Home, Browser, Downloads, Files, Tools — with Settings
+  and Queues reached from the Tools page (Settings also behind Home's gear), so every page keeps
+  its way in
+- ✅ Android: a **Files** page: the files the app downloaded, searched, sorted (newest, name,
+  largest) and filtered by kind from the downloads' own list (no media scan, no new permission),
+  with Open, Share, Show in folder, Rename or move, Verify checksum, Test or Extract an archive
+  and the two removals — each the app's own command, no second way to delete a file
+- ✅ Android: a **Tools** page that gathers the ways to add a download (many links, the clipboard,
+  the Link grabber, video or audio, a torrent or magnet, a QR code of a link) and the app's own
+  pages, over the files' count, their size together and the room left where they are saved
+- ✅ Android: a **Storage** page, from Tools: what the finished downloads take together and the
+  room left where they are saved, each kind's count, size and share of the whole, the largest
+  files (a tap opens one), and the copies that share a name and a size in different folders with
+  the room they waste — a copy's row opens the Files page searched for that name, and the page
+  itself never deletes anything
+- ✅ Android: a page's blocks arrive in motion — its card rises the last few dp and fades in, its
+  figures count up, and each comes a beat after the one before — and stand still when Android's
+  animations are off, slowed or quickened as its animator duration says
+- ✅ Android: the Tools page's storage card sets each of its three figures in its own column, grows
+  when a label wraps so the button never lands on it, and leaves no empty gap under itself
+- ✅ Android: the phone's lists draw a file's kind on one tile, the same in the downloads and on the
+  Files page — its extension ("MP4", "ZIP", "TOR") in its kind's colour on a 40 dp rounded square —
+  a failed download's tile in the error container with the error mark, and an empty list sits on a
+  panel of its own with a hairline round it instead of a mark floating on the page
+- ✅ Android: a link shared to MDM opens a sheet first — **Add to Downloads** (Add link) or **Open in MDM
+  Browser** (an `http`/`https` address with a host, checked by `ShareLink`) — dimming what the text can't
+  do and saying when it has no link at all
+- ✅ Android: Add a link previews the page's own title, description and site name (its tags, no scripts),
+  names the link's kind under the address, and has a globe beside the box for MDM's browser; a page that
+  can't be read or says nothing shows no preview rather than made-up metadata
+- ✅ Android browser: 48 dp buttons and tab segments, a labelled find field that moves to the next match
+  from the keyboard, polite live regions for messages, and switch and radio rows that report their state
+  to TalkBack
+- ✅ Arabic: every English text has one — 85 hand-written strings added ("Free space", "Next run",
+  "Offline", "Upload", the certificates' explanations, the Alarms & reminders step among them), so
+  the phone's Arabic interface shows no English
 - ✅ Settings: **Options → Export / Import...** saves them in a file or copies them as text to paste
   on another computer or phone, and reads either back, showing every change before it is made; no
   passwords, download list or window places in it

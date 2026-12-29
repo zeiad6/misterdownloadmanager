@@ -26,7 +26,7 @@ const TOUCH: f32 = 48.0;
 /// The space around the bars' contents.
 const PAD: f32 = 16.0;
 /// The margin of the cards and the list from the screen's sides.
-const EDGE: f32 = 12.0;
+pub(crate) const EDGE: f32 = 12.0;
 
 /// The width a sheet's contents can use ([`sheet`]): the window's, in the page's own points
 /// (a desktop window's layout drawn on a phone is zoomed by the font scale, [`legacy_zoom`]).
@@ -549,6 +549,8 @@ pub(crate) enum PhonePage {
     Torrent(super::phonetorrent::TorrentPage),
     /// The queues' pages, Welcome, Help, Updates (phonesystem.rs).
     System(Box<super::phonesystem::SystemPage>),
+    /// What the finished files take, by kind, and the copies among them (phonestats.rs).
+    Stats,
 }
 
 impl PhonePage {
@@ -560,6 +562,7 @@ impl PhonePage {
             PhonePage::Language(_) => "language".to_owned(),
             PhonePage::Torrent(p) => format!("torrent-{}", p.id),
             PhonePage::System(p) => p.key(),
+            PhonePage::Stats => "stats".to_owned(),
         }
     }
 
@@ -570,6 +573,7 @@ impl PhonePage {
             PhonePage::Settings(p) => p.back(),
             PhonePage::System(p) => p.back(),
             PhonePage::Language(_) | PhonePage::Torrent(_) => false,
+            PhonePage::Stats => false,
         }
     }
 }
@@ -596,6 +600,7 @@ impl App {
             PhonePage::Language(p) => self.phone_language_page(ui, full, p),
             PhonePage::Torrent(p) => self.phone_torrent_page(ui, full, p),
             PhonePage::System(p) => self.phone_system_page(ui, full, p),
+            PhonePage::Stats => self.phone_stats(ui, full),
         }
     }
 
@@ -795,20 +800,28 @@ pub(crate) fn open_browser(url: Option<String>, entry: BrowserEntry) -> bool {
 pub(crate) enum Tab {
     #[default]
     Home,
-    Downloads,
     /// A placeholder until the phone's browser comes (its own work).
     Browser,
+    Downloads,
+    /// The files the app downloaded, as a file manager (phonefiles.rs).
+    Files,
+    /// The app's tools in one place (phonetools.rs).
+    Tools,
+    /// The queues' page (phonesystem.rs): reached from Tools, not from the bar.
     Queues,
+    /// The settings' first page (phonesettings.rs): reached from Tools and the Home page's gear.
     Settings,
 }
 
 impl Tab {
+    /// The bottom bar's destinations, in the design's order: Home, Browser, Downloads, Files,
+    /// Tools. Queues and Settings keep their pages but not a place on the bar.
     const ALL: [Tab; 5] = [
         Tab::Home,
-        Tab::Downloads,
         Tab::Browser,
-        Tab::Queues,
-        Tab::Settings,
+        Tab::Downloads,
+        Tab::Files,
+        Tab::Tools,
     ];
 
     /// Its name in the bottom bar.
@@ -816,9 +829,13 @@ impl Tab {
         match self {
             // i18n: the phone's bottom bar: the dashboard page (the speed, the counts, the storage)
             Tab::Home => crate::i18n::t("Home"),
-            Tab::Downloads => crate::i18n::t("Downloads"),
             // i18n: the phone's bottom bar: the page of the app's own web browser
             Tab::Browser => crate::i18n::t("Browser"),
+            Tab::Downloads => crate::i18n::t("Downloads"),
+            // i18n: the phone's bottom bar: the page of the files the app downloaded
+            Tab::Files => crate::i18n::t("Files"),
+            // i18n: the phone's bottom bar: the page that gathers the app's tools
+            Tab::Tools => crate::i18n::t("Tools"),
             Tab::Queues => crate::i18n::t("Queues"),
             // i18n: the phone's bottom bar: the page of the app's settings
             Tab::Settings => crate::i18n::t("Settings"),
@@ -830,8 +847,10 @@ impl Tab {
             Tab::Home => Ico::Home,
             Tab::Downloads => Ico::Download,
             Tab::Browser => Ico::Globe,
+            Tab::Files => Ico::Folder,
+            Tab::Tools => Ico::Sliders,
             Tab::Queues => Ico::Queues,
-            Tab::Settings => Ico::Sliders,
+            Tab::Settings => Ico::Gear,
         }
     }
 
@@ -839,8 +858,10 @@ impl Tab {
     pub(crate) fn named(name: &str) -> Option<Tab> {
         match name {
             "home" => Some(Tab::Home),
-            "downloads" => Some(Tab::Downloads),
             "browser" => Some(Tab::Browser),
+            "downloads" => Some(Tab::Downloads),
+            "files" => Some(Tab::Files),
+            "tools" => Some(Tab::Tools),
             "queues" => Some(Tab::Queues),
             "settings" => Some(Tab::Settings),
             _ => None,
@@ -947,7 +968,8 @@ impl App {
         // page itself; a desktop window's page over everything takes its own Back (Esc).
         // (A window of the app's own over the pages, drawn after them, takes Back itself: the
         // delete sheet, a question; phonedl.rs.)
-        let legacy = crate::crash::other_windows() || self.phone_modal();
+        let legacy =
+            crate::crash::other_windows() || self.phone_modal() || crate::phonekit::floating(&ctx);
         if !legacy && !self.phone_pages.is_empty() && self.popup.is_none() {
             let back = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             if back {
@@ -985,6 +1007,14 @@ impl App {
                 false
             }
             Tab::Downloads => self.phone_downloads(ui, page, false, &mut chosen),
+            Tab::Files => {
+                self.phone_files(ui, page, &mut chosen);
+                false
+            }
+            Tab::Tools => {
+                self.phone_tools(ui, page);
+                false
+            }
             // The queues as cards, each with its own page (phonesystem.rs).
             Tab::Queues => {
                 self.phone_queues(ui, page);
@@ -1859,14 +1889,18 @@ impl App {
             },
         );
         let scrolled = scroll.state.clamped_offset().y > 1.0;
+        // i18n: the phone's Home page: the top bar's button that opens the app's settings
+        let bar_actions = [(Ico::Gear, crate::i18n::t("Settings"))];
         let spec = kit::Bar {
             title: Tab::Home.label(),
             nav: kit::Nav::None,
-            actions: &[],
+            actions: &bar_actions,
             scrolled,
             busy: false,
         };
-        kit::app_bar(ui, bar, egui::Id::unique("phone-home-bar"), &spec);
+        if kit::app_bar(ui, bar, egui::Id::unique("phone-home-bar"), &spec).action == Some(0) {
+            set_tab(&ctx, Tab::Settings);
+        }
     }
 
     /// The card of how the downloads go, at English `at`: the speed of the running ones
@@ -2450,7 +2484,10 @@ fn nav_bar(ui: &mut Ui, at: egui::Rect, tab: Tab, rail: bool) -> Option<Tab> {
             label: t.label(),
         })
         .collect();
-    let chosen = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(0);
+    let chosen = Tab::ALL
+        .iter()
+        .position(|t| *t == tab)
+        .unwrap_or(usize::MAX);
     let id = egui::Id::unique("phone-nav");
     if rail {
         crate::phonekit::nav_rail(ui, at, id, &dests, chosen)
@@ -2663,11 +2700,13 @@ pub(crate) enum Ico {
     // --- C: the dashboard.
     /// Home: a house, the bottom bar's first page.
     Home,
+    /// Storage: bars, what the files take (the Tools page's statistics page).
+    Chart,
 }
 
 impl Ico {
     /// Every icon, for their review page (the phone's parts, `/show phone-parts`).
-    pub(crate) const ALL: [Ico; 35] = [
+    pub(crate) const ALL: [Ico; 36] = [
         Ico::Search,
         Ico::More,
         Ico::Pause,
@@ -2703,6 +2742,7 @@ impl Ico {
         Ico::Trash,
         Ico::Sort,
         Ico::Home,
+        Ico::Chart,
     ];
 }
 
@@ -2882,6 +2922,15 @@ pub(crate) fn icon(
             line(&[(5.5, 9.5), (5.5, 20.0), (18.5, 20.0), (18.5, 9.5)]);
             // The way in: an opening in the front, a step above the floor.
             line(&[(10.0, 20.0), (10.0, 14.5), (14.0, 14.5), (14.0, 20.0)]);
+        }
+        Ico::Chart => {
+            for (x, top) in [(4.0, 13.0), (10.5, 6.5), (17.0, 10.0)] {
+                p.rect_filled(
+                    egui::Rect::from_min_max(at(x, top), at(x + 3.0, 20.0)),
+                    1.2 * s,
+                    color,
+                );
+            }
         }
         Ico::Error => {
             p.circle_stroke(at(12.0, 12.0), 9.0 * s, stroke);
@@ -3404,30 +3453,7 @@ fn phone_list(ui: &mut Ui, rows: &[PhoneRow], selected: &[bool], picking: bool) 
                         picked,
                     );
                 } else {
-                    let tr = egui::Rect::from_center_size(tile_c, egui::vec2(40.0, 40.0));
-                    ui.painter().rect_filled(tr, 10.0, t.container_high);
-                    if failed {
-                        icon(ui.painter(), tr.center(), 22.0, Ico::Error, t.error, 1.8);
-                    } else if row.tile.is_empty() {
-                        icon(
-                            ui.painter(),
-                            tr.center(),
-                            22.0,
-                            Ico::File,
-                            row.tile_ink,
-                            1.8,
-                        );
-                    } else {
-                        let g = kit::label_galley(
-                            ui,
-                            &row.tile,
-                            Type::LabelSmall.font_capped(1.3),
-                            row.tile_ink,
-                            38.0,
-                        );
-                        let gs = g.size();
-                        ui.painter().galley(tr.center() - gs / 2.0, g, row.tile_ink);
-                    }
+                    kit::kind_tile(ui, tile_c, &row.tile, row.tile_ink, failed);
                 }
                 let x = kit::start_x(screen, text_x);
                 let mut y = screen.min.y + 12.0;
@@ -4066,16 +4092,33 @@ mod tab_tests {
         assert_eq!(Tab::ALL[0], Tab::Home);
         assert_eq!(Tab::default(), Tab::Home);
         assert_eq!(Tab::ALL.len(), 5);
+        // The design's order: Home, Browser, Downloads, Files, Tools.
+        assert_eq!(
+            Tab::ALL,
+            [
+                Tab::Home,
+                Tab::Browser,
+                Tab::Downloads,
+                Tab::Files,
+                Tab::Tools
+            ]
+        );
         for (tab, name) in [
             (Tab::Home, "home"),
-            (Tab::Downloads, "downloads"),
             (Tab::Browser, "browser"),
+            (Tab::Downloads, "downloads"),
+            (Tab::Files, "files"),
+            (Tab::Tools, "tools"),
             (Tab::Queues, "queues"),
             (Tab::Settings, "settings"),
         ] {
             assert_eq!(Tab::named(name), Some(tab));
         }
         assert_eq!(Tab::named("nope"), None);
+        // A page off the bar keeps its name (screenshots, tests) but no place on it.
+        for off in [Tab::Queues, Tab::Settings] {
+            assert!(!Tab::ALL.contains(&off), "{off:?} is on the bar");
+        }
     }
 }
 
@@ -4122,6 +4165,7 @@ mod icon_tests {
             Ico::Trash => 32,
             Ico::Sort => 33,
             Ico::Home => 34,
+            Ico::Chart => 35,
         }
     }
 
@@ -4129,6 +4173,6 @@ mod icon_tests {
     fn the_review_page_has_every_icon_once() {
         let mut seen: Vec<usize> = Ico::ALL.iter().map(|i| place(*i)).collect();
         seen.sort_unstable();
-        assert_eq!(seen, (0..35).collect::<Vec<_>>());
+        assert_eq!(seen, (0..36).collect::<Vec<_>>());
     }
 }

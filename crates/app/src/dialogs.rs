@@ -1188,6 +1188,15 @@ impl AddUrl {
         }
     }
 
+    /// The sheet for an address already known (the phone's QR page shows one): the box holds it
+    /// and nothing is read from the clipboard.
+    pub fn with_address(address: String) -> Self {
+        AddUrl {
+            address,
+            ..AddUrl::default()
+        }
+    }
+
     /// The clipboard's text in the box, when it is an address MDM downloads and the box is
     /// still empty (nothing typed or picked meanwhile).
     fn fill_from_clipboard(&mut self, clip: &str) {
@@ -1510,10 +1519,16 @@ impl AddUrl {
                 };
                 let edited = phone_address_box(
                     ui,
-                    at(pad, 22.0, w, 56.0),
+                    at(pad, 22.0, w - 56.0, 56.0),
                     &mut self.address,
                     "add-url",
                     self.error.is_some(),
+                );
+                phone_browser_button(
+                    ui,
+                    egui::pos2(pad + w - 24.0, 22.0 + 28.0),
+                    egui::Id::unique(("add-url", "phone-browser")),
+                    &self.address,
                 );
                 if !self.focused {
                     edited.edit.request_focus();
@@ -1602,16 +1617,23 @@ impl AddUrl {
                 );
                 let text_x = pad + 40.0 + 16.0;
                 let text_w = width - text_x - pad;
-                // i18n: the phone's Add a link sheet, under the address until a link is in it
-                let hint = crate::i18n::t("Paste or type a link: its file shows here");
-                let g = kit::layout(
-                    ui,
-                    hint,
-                    Type::BodyMedium.font(),
-                    t.on_surface_variant,
-                    text_w,
-                    2,
-                );
+                // What the link is, as far as its address tells (a video, an archive, a
+                // torrent…); until one is in, what the sheet is for.
+                let kind = crate::model::parse_address(&self.address)
+                    .ok()
+                    .filter(|u| u.scheme() == "magnet" || mdm_engine::supported(u))
+                    .map(|u| crate::phonelink::Kind::of(&u, None, false))
+                    .filter(|k| *k != crate::phonelink::Kind::Other);
+                let (hint, hint_font, hint_ink) = match kind {
+                    Some(k) => (k.label(), Type::BodyLarge.font(), t.on_surface),
+                    None => (
+                        // i18n: the phone's Add a link sheet, under the address until a link is in it
+                        crate::i18n::t("Paste or type a link: its file shows here").to_owned(),
+                        Type::BodyMedium.font(),
+                        t.on_surface_variant,
+                    ),
+                };
+                let g = kit::layout(ui, &hint, hint_font, hint_ink, text_w, 2);
                 let gh = g.size().y;
                 kit::draw_from_start(
                     ui,
@@ -1751,6 +1773,43 @@ fn phone_address_box(
         pasted,
         edit,
     }
+}
+
+/// The address the phone sheet's "open in the browser" button opens, when its text holds a web
+/// address this edition's browser offers: http or https, not one `edition::refused` names.
+fn phone_browser_url(text: &str) -> Option<Url> {
+    let url = crate::model::parse_address(text).ok()?;
+    (matches!(url.scheme(), "http" | "https") && crate::edition::refused(url.as_str()).is_none())
+        .then_some(url)
+}
+
+/// The globe button beside a phone sheet's address box: opens the address typed there in MDM's
+/// browser, pushed in as a page opened from the app. Muted and inert while the box doesn't hold
+/// a web address (or this edition refuses it). True when it asked the browser for the address.
+fn phone_browser_button(ui: &mut Ui, c: Pos2, id: egui::Id, text: &str) -> bool {
+    use crate::app::phone::Ico;
+    use crate::phonekit as kit;
+    // i18n: the phone's Add a link sheet: the globe beside the address box, which opens the address in MDM's browser
+    let label = crate::i18n::t("Open in browser");
+    let url = phone_browser_url(text);
+    let t = kit::tones();
+    let r = kit::icon_button_enabled(
+        ui,
+        c,
+        id,
+        Ico::Globe,
+        label,
+        t.on_surface_variant,
+        t.outline,
+        url.is_some(),
+    );
+    if r.clicked()
+        && let Some(url) = url
+    {
+        crate::phonebrowser::open(Some(url.as_str()), crate::app::phone::BrowserEntry::Push);
+        return true;
+    }
+    false
 }
 
 /// Where Add URL's parts are, from its client's top left: the desktop's window (IDM's, client
@@ -2055,6 +2114,9 @@ pub struct FileInfo {
     zip_preview: Option<crate::zippreview::ZipPreview>,
     /// The files ticked in Zip preview: Start (or Later) adds only them, as one download.
     pub zip_pick: Option<crate::zippreview::Chosen>,
+    /// The web page's preview (the phone's Add a link sheet), read in the background once the
+    /// look-up says the address is a page.
+    preview: PagePreview,
     /// Send to (#2141): the paired MDMs, each with whether it takes this download only as a
     /// file (its edition doesn't download the address: it is downloaded here first). The app
     /// sets it each frame; none: no Send to button (and never in a phone's layout).
@@ -2094,6 +2156,60 @@ impl ProbeError {
 /// [`FileInfo::zip_look`]'s answer, once it came.
 type ZipLook =
     Arc<Mutex<Option<Result<Option<mdm_engine::remotezip::Listing>, mdm_engine::Error>>>>;
+
+/// What reading a page's preview answered: the page's own metadata, none when the page states
+/// nothing, or why the read failed.
+type PreviewAnswer = Result<Option<crate::phonepreview::Preview>, String>;
+
+/// Where a preview read in the background puts its answer.
+type PreviewSlot = Arc<Mutex<Option<PreviewAnswer>>>;
+
+/// What a phone's Add a link sheet knows of the web page its address is: the page's own
+/// title, description and site name (`crate::phonepreview`), read in the background once the
+/// look-up says the address is a page (`ProbeInfo::web_page`). Nothing is made up: a page that
+/// says nothing shows no preview.
+enum PagePreview {
+    /// Not a page, or the look-up hasn't said yet.
+    None,
+    /// Being read; `task` is aborted when it is replaced, or when the sheet goes.
+    Loading {
+        url: Url,
+        slot: PreviewSlot,
+        task: tokio::task::JoinHandle<()>,
+    },
+    /// What the page said about itself.
+    Ready {
+        url: Url,
+        preview: crate::phonepreview::Preview,
+    },
+    /// The page couldn't be read, or said nothing about itself.
+    Unavailable { url: Url },
+}
+
+impl PagePreview {
+    /// The address it is for, when there is one.
+    fn url(&self) -> Option<&Url> {
+        match self {
+            PagePreview::None => None,
+            PagePreview::Loading { url, .. }
+            | PagePreview::Ready { url, .. }
+            | PagePreview::Unavailable { url } => Some(url),
+        }
+    }
+
+    /// Forget it, cancelling the read when one is going on.
+    fn stop(&mut self) {
+        *self = PagePreview::None;
+    }
+}
+
+impl Drop for PagePreview {
+    fn drop(&mut self) {
+        if let PagePreview::Loading { task, .. } = self {
+            task.abort();
+        }
+    }
+}
 
 pub enum Start {
     Now,
@@ -2203,6 +2319,7 @@ impl FileInfo {
             zip_look: None,
             zip_preview: None,
             zip_pick: None,
+            preview: PagePreview::None,
             once_certs: Vec::new(),
             new_allowed_certs: Vec::new(),
             cert_ask: None,
@@ -2225,6 +2342,7 @@ impl FileInfo {
         self.info = None;
         // The old way's answer is closed.
         self.kept = None;
+        self.preview.stop();
     }
 
     /// The account that takes the address appeared or changed (the services' host lists are
@@ -2298,6 +2416,61 @@ impl FileInfo {
         self.probe = Probe::default();
         self.kept = None;
         self.url_bad = false;
+        self.preview.stop();
+    }
+
+    /// Read the page's preview in the background: its own tags, bounded and checked
+    /// (`crate::phonepreview`). `ctx` is woken when the answer lands.
+    fn start_preview(&mut self, ctx: &egui::Context) {
+        let slot: PreviewSlot = Arc::new(Mutex::new(None));
+        let (slot, land, ctx) = (slot.clone(), slot.clone(), ctx.clone());
+        let (headers, opts) = (self.request.headers.clone(), self.request.opts.clone());
+        let url = self.url.clone();
+        let asked = url.clone();
+        let task = self.rt.spawn(async move {
+            let parts = crate::app::RequestParts { headers, opts };
+            let res = crate::phonepreview::fetch(
+                asked,
+                parts,
+                crate::phonepreview::MAX_BYTES,
+                crate::phonepreview::TIMEOUT,
+            )
+            .await;
+            *land.lock().unwrap() = Some(res);
+            ctx.request_repaint();
+        });
+        self.preview = PagePreview::Loading { url, slot, task };
+    }
+
+    /// Keep the preview in step with the sheet's address: start reading a page's preview once
+    /// the look-up says it is one, pick up its answer, and forget any preview of another
+    /// address (or one no longer a page, or while the address is being typed).
+    fn sync_preview(&mut self, ctx: &egui::Context, page: bool) {
+        if !page || self.phone_url_edited_at.is_some() {
+            if self.preview.url().is_some() {
+                self.preview.stop();
+            }
+            return;
+        }
+        if !self.preview.url().is_some_and(|u| *u == self.url) {
+            self.start_preview(ctx);
+            return;
+        }
+        let came = match &self.preview {
+            PagePreview::Loading { slot, .. } => slot.lock().unwrap().take(),
+            _ => None,
+        };
+        if let Some(res) = came {
+            self.preview = match res {
+                Ok(Some(preview)) => PagePreview::Ready {
+                    url: self.url.clone(),
+                    preview,
+                },
+                _ => PagePreview::Unavailable {
+                    url: self.url.clone(),
+                },
+            };
+        }
     }
 
     /// Look up only the address that remains after typing stops.
@@ -3402,13 +3575,19 @@ impl FileInfo {
                 let at = |x: f32, y: f32, w: f32, h: f32| {
                     egui::Rect::from_min_size(o + vec2(x, y), vec2(w, h))
                 };
-                // The address, with Paste in its box.
+                // The address, with Paste in its box and the browser beside it.
                 let edited = phone_address_box(
                     ui,
-                    at(pad, 22.0, w, 56.0),
+                    at(pad, 22.0, w - 56.0, 56.0),
                     &mut self.url_text,
                     &own("file-info"),
                     self.url_bad,
+                );
+                phone_browser_button(
+                    ui,
+                    egui::pos2(pad + w - 24.0, 22.0 + 28.0),
+                    egui::Id::unique((own("file-info-browser"), "phone")),
+                    &self.url_text,
                 );
                 let now = ui.ctx().input(|i| i.time);
                 if edited.changed {
@@ -3418,6 +3597,11 @@ impl FileInfo {
                     self.phone_url_edited_at = Some(now - 1.0);
                 }
                 self.phone_url_settled(ui.ctx(), now);
+                // A web page's own preview is read once the look-up says the address is a
+                // page; a file's never is.
+                let page = self.phone_url_edited_at.is_none()
+                    && matches!(&self.info, Some(Ok(pi)) if pi.web_page);
+                self.sync_preview(ui.ctx(), page);
 
                 // The file: its type's tile, its name (two lines at most) and its size; a
                 // skeleton of that row while the address is being looked at (nothing made up).
@@ -3463,11 +3647,23 @@ impl FileInfo {
                         Some(e.text().to_owned()),
                     ),
                 };
+                // What the link is, as far as its address and the look-up say; the category
+                // already names some files (a video is in Video), so it is only shown when it
+                // adds what the category doesn't.
+                let category = self.category.shown();
+                let kind = shown_info.and_then(|i| i.as_ref().ok()).map(|pi| {
+                    crate::phonelink::Kind::of(&self.url, Some(&pi.file_name), pi.web_page)
+                });
                 // A failed look-up in the rows' own plain words ("The file isn't on the server any
                 // more (404). Check the address."), not the engine's.
                 let line = match &failed {
                     Some(why) => crate::app::phonesystem::plain_error(why),
-                    None => format!("{} · {}", size, self.category.shown()),
+                    None => match kind {
+                        Some(k) if k.label() != category => {
+                            format!("{} · {} · {}", size, k.label(), category)
+                        }
+                        _ => format!("{} · {}", size, category),
+                    },
                 };
                 let line_g = kit::layout(
                     ui,
@@ -3576,6 +3772,125 @@ impl FileInfo {
                     }
                 }
                 y += row_h;
+
+                // The web page's own preview: its site, title and description as the page
+                // states them, read in the background; loading, or why it isn't there, with a
+                // retry. Nothing is made up when the page says nothing.
+                if page {
+                    let inner = w - 24.0;
+                    let mut retry = false;
+                    match &self.preview {
+                        PagePreview::Loading { url, .. } if *url == self.url => {
+                            let g = kit::layout(
+                                ui,
+                                // i18n: the phone's Add a link sheet: the web page's preview is being read
+                                crate::i18n::t("Loading preview"),
+                                Type::BodyMedium.font(),
+                                t.on_surface_variant,
+                                inner,
+                                2,
+                            );
+                            let h = (g.size().y + 32.0).max(56.0);
+                            let card = winui::rect(at(pad, y, w, h));
+                            ui.painter().rect_filled(card, 12.0, t.container);
+                            kit::draw_from_start(
+                                ui,
+                                g.clone(),
+                                kit::start_x(card, 12.0),
+                                card.center().y - g.size().y / 2.0,
+                            );
+                            y += h + 8.0;
+                        }
+                        PagePreview::Ready { url, preview } if *url == self.url => {
+                            let mut lines = Vec::new();
+                            if let Some(s) = preview.site.as_deref() {
+                                lines.push(kit::layout(
+                                    ui,
+                                    &crate::i18n::isolate(s),
+                                    Type::LabelMedium.font(),
+                                    t.on_surface_variant,
+                                    inner,
+                                    1,
+                                ));
+                            }
+                            if let Some(s) = preview.title.as_deref() {
+                                lines.push(kit::layout(
+                                    ui,
+                                    &crate::i18n::isolate(s),
+                                    Type::BodyLarge.font(),
+                                    t.on_surface,
+                                    inner,
+                                    2,
+                                ));
+                            }
+                            if let Some(s) = preview.description.as_deref() {
+                                lines.push(kit::layout(
+                                    ui,
+                                    &crate::i18n::isolate(s),
+                                    Type::BodyMedium.font(),
+                                    t.on_surface_variant,
+                                    inner,
+                                    3,
+                                ));
+                            }
+                            if !lines.is_empty() {
+                                let gap = 4.0;
+                                let inner_h: f32 = lines.iter().map(|g| g.size().y).sum::<f32>()
+                                    + gap * (lines.len().saturating_sub(1) as f32);
+                                let h = inner_h + 24.0;
+                                let card = winui::rect(at(pad, y, w, h));
+                                ui.painter().rect_filled(card, 12.0, t.container);
+                                let mut ly = y + 12.0;
+                                for g in &lines {
+                                    let gh = g.size().y;
+                                    kit::draw_from_start(
+                                        ui,
+                                        g.clone(),
+                                        kit::start_x(card, 12.0),
+                                        ly,
+                                    );
+                                    ly += gh + gap;
+                                }
+                                y += h + 8.0;
+                            }
+                        }
+                        PagePreview::Unavailable { url } if *url == self.url => {
+                            let h = 56.0;
+                            let card = winui::rect(at(pad, y, w, h));
+                            ui.painter().rect_filled(card, 12.0, t.container);
+                            let g = kit::layout(
+                                ui,
+                                // i18n: the phone's Add a link sheet: the web page's preview couldn't be read, or the page says nothing about itself
+                                crate::i18n::t("Preview unavailable"),
+                                Type::BodyMedium.font(),
+                                t.on_surface_variant,
+                                (inner - 48.0).max(40.0),
+                                2,
+                            );
+                            kit::draw_from_start(
+                                ui,
+                                g.clone(),
+                                kit::start_x(card, 12.0),
+                                card.center().y - g.size().y / 2.0,
+                            );
+                            let retry_label = crate::i18n::t("Try again");
+                            let r = kit::icon_button(
+                                ui,
+                                egui::pos2(kit::end_x(card, 12.0 + 24.0), card.center().y),
+                                egui::Id::unique((own("file-info-preview-retry"), "phone")),
+                                Ico::Retry,
+                                retry_label,
+                                t.on_surface_variant,
+                            );
+                            retry = r.clicked();
+                            y += h + 8.0;
+                        }
+                        _ => {}
+                    }
+                    if retry {
+                        self.start_preview(ui.ctx());
+                    }
+                }
 
                 // Save to: a row; a tap opens the categories as a dialog of radio rows.
                 let folder = self.dest().parent().map(display_path).unwrap_or_default();

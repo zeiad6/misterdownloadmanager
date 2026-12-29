@@ -535,6 +535,7 @@ impl App {
                 icon: r.icon,
                 image: None,
                 trailing: Trailing::None,
+                tile: None,
                 enabled: true,
                 danger: false,
             })

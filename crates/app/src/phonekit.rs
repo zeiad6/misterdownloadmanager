@@ -40,6 +40,8 @@ pub mod dp {
     pub const NAV: f32 = 80.0;
     /// An icon.
     pub const ICON: f32 = 24.0;
+    /// A file's kind's tile at a row's start (its extension on a rounded square).
+    pub const TILE: f32 = 40.0;
     /// A switch's track.
     pub const SWITCH_W: f32 = 52.0;
     pub const SWITCH_H: f32 = 32.0;
@@ -273,10 +275,7 @@ pub struct Tones {
     pub error: Color32,
     pub on_error: Color32,
     /// A failed download's badge, an error banner.
-    // Used by the list's coming refinement (#2466).
-    #[allow(dead_code)]
     pub error_container: Color32,
-    #[allow(dead_code)]
     pub on_error_container: Color32,
     /// A determinate progress bar's track (the fill is `primary`).
     pub progress_track: Color32,
@@ -481,6 +480,18 @@ pub fn draw_from_start(ui: &Ui, galley: std::sync::Arc<egui::Galley>, x: f32, y:
     ui.painter().galley(pos2(x, y), galley, c);
 }
 
+/// A laid-out text drawn with its end edge at screen x `end` and its top at `y` (a value at the
+/// trailing side of a row, in either reading direction).
+///
+/// [`layout`] aligns its galley to the reading's start, so a right-to-left galley's rect sits
+/// left of the anchor (`rect.right() == 0.0` for `Align::RIGHT`): the anchor is `end + w` there
+/// and `end - w` in a left-to-right reading.
+pub fn draw_from_end(ui: &Ui, galley: std::sync::Arc<egui::Galley>, end: f32, y: f32) {
+    let w = galley.size().x;
+    let x = if rtl() { end + w } else { end - w };
+    draw_from_start(ui, galley, x, y);
+}
+
 // ---- pressed feedback -----------------------------------------------------------------------
 
 /// A pressed control's answer at `r` (screen): its state layer while held, and a ripple
@@ -558,6 +569,9 @@ pub struct Row<'a> {
     /// loaders and its bytes, drawn 24 dp wide at its own proportions.
     pub image: Option<(&'a str, &'static [u8])>,
     pub trailing: Trailing<'a>,
+    /// Its kind on a [`dp::TILE`] tile at its start: a file's extension ("MP4", "TOR") and the
+    /// colour its kind wears, so a file looks the same in every list of the phone.
+    pub tile: Option<(&'a str, Color32)>,
     pub enabled: bool,
     /// A dangerous action (Reset): the title in the error colour.
     pub danger: bool,
@@ -571,6 +585,7 @@ impl<'a> Row<'a> {
             icon: None,
             image: None,
             trailing: Trailing::None,
+            tile: None,
             enabled: true,
             danger: false,
         }
@@ -581,6 +596,12 @@ impl<'a> Row<'a> {
     }
     pub fn icon(mut self, i: Ico) -> Self {
         self.icon = Some(i);
+        self
+    }
+    /// Its kind on a 40 dp tile at its start instead of an icon: `text` is the file's extension
+    /// ("MP4"), empty for the plain file mark, and `tone` the ink its kind reads in.
+    pub fn tile(mut self, text: &'a str, tone: Color32) -> Self {
+        self.tile = Some((text, tone));
         self
     }
     /// A picture at its start instead of an icon: `uri` names `bytes` for egui's image loaders
@@ -603,6 +624,41 @@ impl<'a> Row<'a> {
     }
 }
 
+/// A file's kind on a 40 dp tile centred at `at`: its extension ("MP4", "TOR") on the stronger
+/// container, or the file mark when it has none. A failed one wears the error container and the
+/// error mark instead. The download list and the Files list both draw it through here, so one
+/// file looks the same wherever the phone shows it.
+pub fn kind_tile(ui: &Ui, at: Pos2, text: &str, tone: Color32, failed: bool) {
+    let t = tones();
+    let tile = Rect::from_center_size(at, vec2(dp::TILE, dp::TILE));
+    if failed {
+        ui.painter().rect_filled(tile, 10.0, t.error_container);
+        icon(
+            ui.painter(),
+            at,
+            22.0,
+            Ico::Error,
+            t.on_error_container,
+            1.8,
+        );
+        return;
+    }
+    ui.painter().rect_filled(tile, 10.0, t.container_high);
+    if text.is_empty() {
+        icon(ui.painter(), at, 22.0, Ico::File, tone, 1.8);
+        return;
+    }
+    let g = label_galley(
+        ui,
+        text,
+        Type::LabelSmall.font_capped(1.3),
+        tone,
+        dp::TILE - 2.0,
+    );
+    let size = g.size();
+    ui.painter().galley(at - size / 2.0, g, tone);
+}
+
 /// [`Row`] across `ui`'s width, allocated where `ui` lays out next. Its response clicks on a tap
 /// anywhere on it (none while it isn't enabled).
 pub fn row(ui: &mut Ui, id: Id, r: &Row) -> Response {
@@ -611,7 +667,9 @@ pub fn row(ui: &mut Ui, id: Id, r: &Row) -> Response {
     // The leading icon grows with the text (up to half again), so a large font's rows keep
     // their icon in proportion.
     let lead_icon = dp::ICON * text_scale().clamp(1.0, 1.5);
-    let lead = if r.icon.is_some() || r.image.is_some() {
+    let lead = if r.tile.is_some() {
+        dp::MARGIN + dp::TILE + dp::MARGIN
+    } else if r.icon.is_some() || r.image.is_some() {
         dp::MARGIN + lead_icon + dp::MARGIN
     } else {
         dp::MARGIN
@@ -689,7 +747,16 @@ pub fn row(ui: &mut Ui, id: Id, r: &Row) -> Response {
     } else {
         cy
     };
-    if let Some((uri, bytes)) = r.image {
+    if let Some((text, tone)) = r.tile {
+        let on = ink(tone);
+        kind_tile(
+            ui,
+            pos2(start_x(rect, dp::MARGIN + dp::TILE / 2.0), icon_y),
+            text,
+            on,
+            false,
+        );
+    } else if let Some((uri, bytes)) = r.image {
         // 24 dp wide, a flag's 4:3 (18 dp tall), its corners softened, and a hairline round it
         // so a white flag keeps its edge on a light page.
         let c = pos2(start_x(rect, dp::MARGIN + lead_icon / 2.0), icon_y);
@@ -1070,13 +1137,41 @@ pub fn icon_button(
     label: &str,
     color: Color32,
 ) -> Response {
+    icon_button_enabled(ui, c, id, ico, label, color, color, true)
+}
+
+/// An icon button that can also be off: `muted` when it can't be pressed, no press layer, and
+/// a screen reader hears it is disabled; still a 48 dp target and named `label`.
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_enabled(
+    ui: &mut Ui,
+    c: Pos2,
+    id: Id,
+    ico: Ico,
+    label: &str,
+    color: Color32,
+    muted: Color32,
+    enabled: bool,
+) -> Response {
     let rect = Rect::from_center_size(c, vec2(dp::TOUCH, dp::TOUCH));
-    let resp = ui.interact(rect, id, Sense::click());
-    if resp.is_pointer_button_down_on() {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let resp = ui.interact(rect, id, sense);
+    if enabled && resp.is_pointer_button_down_on() {
         ui.painter().circle_filled(c, 20.0, state_layer(color));
     }
-    icon(ui.painter(), c, dp::ICON, ico, color, 1.8);
-    crate::winui::expose(&resp, egui::Role::Button, label, true, None);
+    icon(
+        ui.painter(),
+        c,
+        dp::ICON,
+        ico,
+        if enabled { color } else { muted },
+        1.8,
+    );
+    crate::winui::expose(&resp, egui::Role::Button, label, enabled, None);
     resp
 }
 
@@ -1568,6 +1663,73 @@ fn motion_clock(ctx: &egui::Context, key: Id, pass: u64) -> Option<f64> {
 pub fn opened(ctx: &egui::Context, id: Id) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(id.with("kit-opening"), (f64::NEG_INFINITY, pass)));
+}
+
+// ---- entrance motion ------------------------------------------------------------------------
+
+/// The gap between one item of a page's entrance and the next (seconds): a page's blocks,
+/// figures and rows come in one after another rather than all at once.
+pub const STAGGER_STEP: f64 = 0.04;
+
+/// How far the `index`-th item of `page`'s entrance has come, 0 to 1: it starts
+/// [`STAGGER_STEP`] after the item before it and settles over `secs`, eased out; 1 at once with
+/// animations off.
+pub fn stagger(ctx: &egui::Context, page: Id, index: usize, secs: f64) -> f32 {
+    if reduced_motion() {
+        return 1.0;
+    }
+    let scale = motion_scale();
+    let delay = STAGGER_STEP * index as f64 * scale;
+    let key = page.with(("kit-stagger", index));
+    let pass = ctx.cumulative_pass_nr();
+    let t = motion_clock(ctx, key, pass).map_or(0.0, |dt| {
+        (dt - delay).clamp(0.0, secs * scale) as f32 / (secs * scale).max(1e-3) as f32
+    });
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    // Emphasized deceleration: quick off the mark, settling into place.
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// `to`, counted up from the figure shown before over `secs`: a number that changes arrives by
+/// counting rather than by a jump (from 0 the first time `id`'s item is drawn). `to` at once
+/// with animations off, or in the first frame of a page it wasn't drawn in the frame before.
+pub fn count(ctx: &egui::Context, id: Id, to: u64, secs: f64) -> u64 {
+    if reduced_motion() {
+        return to;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let key = id.with("kit-count");
+    let now = ctx.input(|i| i.time);
+    let stored = ctx
+        .data(|d| d.get_temp::<(u64, u64, f64, u64)>(key))
+        .filter(|(_, _, _, last)| last + 1 >= pass);
+    // A figure it counted to before, or one it was counting to when it was asked for another:
+    // it goes on from what it shows, so a change mid-count doesn't jump.
+    let (base, target, start) = match stored {
+        Some((base, target, start, _)) if target == to => (base, target, start),
+        Some((base, target, start, _)) => (tween(base, target, start, now, secs), to, now),
+        None => (0, to, f64::NAN),
+    };
+    // Its first frame only starts the clock: a page's first frame can take long (fonts), and
+    // counted from before it the count was done before anything of it showed.
+    let start = if start.is_nan() { now } else { start };
+    let shown = tween(base, target, start, now, secs);
+    ctx.data_mut(|d| d.insert_temp(key, (base, target, start, pass)));
+    if shown != target {
+        ctx.request_repaint();
+    }
+    shown
+}
+
+/// `base` to `target` `now` seconds after `start`, over `secs`, eased out.
+fn tween(base: u64, target: u64, start: f64, now: f64, secs: f64) -> u64 {
+    let secs = (secs * motion_scale()).max(1e-3);
+    let t = ((now - start) / secs).clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - t).powi(3);
+    let base = base as f64;
+    (base + (target as f64 - base) * eased).round() as u64
 }
 
 /// How long a page takes to go back out (seconds): its push reversed, a little quicker, as
@@ -3360,7 +3522,9 @@ pub fn empty_state(
     action: Option<&str>,
 ) -> bool {
     let t = tones();
-    let w = (rect.width() - 64.0).max(120.0);
+    // The panel the state sits on, and the room its words have inside it.
+    let panel_w = (rect.width() - 32.0).min(560.0);
+    let w = (panel_w - 32.0).max(120.0);
     let tg = layout_centered(ui, title, Type::TitleMedium.font(), t.on_surface, w);
     let bg = layout_centered(ui, body, Type::BodyMedium.font(), t.on_surface_variant, w);
     let bw = action.map_or(0.0, |a| button_width(ui, a));
@@ -3370,10 +3534,27 @@ pub fn empty_state(
         + 8.0
         + bg.size().y
         + if action.is_some() { 24.0 + 40.0 } else { 0.0 };
-    let mut y = rect.center().y - total / 2.0;
+    // On a panel of its own (the container's fill, a hairline outline), so an empty list reads as
+    // one thing held together rather than a mark floating on the page; a page too narrow or too
+    // short for it keeps the plain centred state.
+    let panel = Rect::from_center_size(
+        rect.center(),
+        vec2(panel_w, (total + 48.0).min(rect.height())),
+    );
+    if panel.width() > 160.0 && panel.height() >= total + 47.0 {
+        ui.painter().rect_filled(panel, 20.0, t.container);
+        ui.painter().rect_stroke(
+            panel,
+            20.0,
+            egui::Stroke::new(1.0, t.outline_variant),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let center = panel.center();
+    let mut y = center.y - total / 2.0;
     icon(
         ui.painter(),
-        pos2(rect.center().x, y + 36.0),
+        pos2(center.x, y + 36.0),
         72.0,
         ico,
         t.on_surface_variant,
@@ -3381,16 +3562,15 @@ pub fn empty_state(
     );
     y += 72.0 + 16.0;
     let th = tg.size().y;
-    ui.painter()
-        .galley(pos2(rect.center().x, y), tg, t.on_surface);
+    ui.painter().galley(pos2(center.x, y), tg, t.on_surface);
     y += th + 8.0;
     let bh = bg.size().y;
     ui.painter()
-        .galley(pos2(rect.center().x, y), bg, t.on_surface_variant);
+        .galley(pos2(center.x, y), bg, t.on_surface_variant);
     y += bh + 24.0;
     match action {
         Some(a) => {
-            let b = Rect::from_min_size(pos2(rect.center().x - bw / 2.0, y), vec2(bw, 40.0));
+            let b = Rect::from_min_size(pos2(center.x - bw / 2.0, y), vec2(bw, 40.0));
             button(
                 ui,
                 b,
@@ -4115,6 +4295,8 @@ mod tests {
             // The Home page's Add link, drawn once nothing is left to download.
             ("phone.rs", 1),
             ("phonesystem.rs", 1),
+            // The Tools page's QR view: Download this link starts one.
+            ("phonetools.rs", 1),
             ("phonetorrent.rs", 1),
             ("progress.rs", 1),
             ("torrentphone.rs", 1),
@@ -5361,4 +5543,83 @@ pub fn nav_rail(ui: &mut Ui, rect: Rect, id: Id, dests: &[Dest], chosen: usize) 
         }
     }
     picked
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, t: f64) {
+        let input = egui::RawInput {
+            time: Some(t),
+            ..Default::default()
+        };
+        // The deltas of the font atlas and the shapes are the window's business: this frame is
+        // never drawn, so they are cleared rather than dropped unapplied (which egui refuses).
+        let mut out = ctx.run_pass(input, |_| {});
+        out.textures_delta.clear();
+    }
+
+    /// A page's items come in one after another: the first is under way before the second has
+    /// started, and both settle at 1.
+    #[test]
+    fn staggered_items_follow_one_another() {
+        set_reduced_motion(false);
+        let ctx = egui::Context::default();
+        let page = Id::unique("stagger");
+        let (mut first, mut second) = (0.0, 0.0);
+        let mut t = 0.0;
+        for k in 0..40 {
+            t += 0.02;
+            frame(&ctx, t);
+            let (a, b) = (stagger(&ctx, page, 0, 0.2), stagger(&ctx, page, 1, 0.2));
+            if k == 5 {
+                (first, second) = (a, b);
+            }
+            if k == 39 {
+                assert_eq!((a, b), (1.0, 1.0), "an item never settled");
+            }
+        }
+        assert!(first > 0.0, "the first item never started: {first}");
+        assert!(
+            first > second,
+            "the second item overtook the first: {first} {second}"
+        );
+    }
+
+    /// A count starts from 0, climbs, and lands exactly on its figure; asked for a new figure
+    /// mid-count it goes on from where it is, never back to 0.
+    #[test]
+    fn a_count_climbs_and_lands_on_its_figure() {
+        set_reduced_motion(false);
+        let ctx = egui::Context::default();
+        let id = Id::unique("count");
+        let mut seen = Vec::new();
+        let mut t = 0.0;
+        for _ in 0..40 {
+            t += 0.02;
+            frame(&ctx, t);
+            seen.push(count(&ctx, id, 120, 0.3));
+        }
+        assert_eq!(seen[0], 0, "the first frame must not jump to the figure");
+        assert!(
+            seen.windows(2).all(|w| w[1] >= w[0]),
+            "the count went back: {seen:?}"
+        );
+        assert_eq!(
+            *seen.last().unwrap(),
+            120,
+            "the count never landed: {seen:?}"
+        );
+        // A new figure mid-count: it carries on from what it showed, not from 0.
+        let mid = count(&ctx, id, 300, 0.3);
+        assert_eq!(mid, 120, "a new figure must start from what is shown");
+        for _ in 0..40 {
+            t += 0.02;
+            frame(&ctx, t);
+            let _ = count(&ctx, id, 300, 0.3);
+        }
+        frame(&ctx, t + 0.01);
+        assert_eq!(count(&ctx, id, 300, 0.3), 300);
+    }
 }

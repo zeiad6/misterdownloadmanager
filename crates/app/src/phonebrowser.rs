@@ -769,6 +769,14 @@ pub fn texts_json() -> String {
         "Try again",
         // i18n: the phone's browser: OK
         "OK",
+        // i18n: the phone's share sheet: its title, when another app shares a link with MDM
+        "Share to MDM",
+        // i18n: the phone's share sheet: a row, add the link to MDM's downloads (Add a link)
+        "Add to Downloads",
+        // i18n: the phone's share sheet: a row, open the link in MDM's browser
+        "Open in MDM Browser",
+        // i18n: the phone's share sheet: the shared text has no link MDM can download or open
+        "No link to download or open in this text.",
     ];
     // English (the key the browser looks a text up by) to its translation; `t` gives the
     // English itself when the language has none.

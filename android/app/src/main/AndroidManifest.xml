@@ -47,6 +47,35 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.Mdm">
 
+        <!-- A link shared to MDM, or a file's link handed over with its type: the sheet asks
+             first (Add to Downloads, or Open in MDM Browser) and hands the chosen action to
+             MainActivity with an explicit intent. It doesn't run the app itself, and the shared
+             text or validated address is all that travels on. -->
+        <activity
+            android:name=".ShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.Mdm.Share">
+            <!-- Share a link (a page's address, a text with links) to MDM. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <!-- A file's link handed to MDM with its type, of any type: a browser's "open the
+                 download with another app" (Firefox for Android's) asks for one. A filter that
+                 names a type matches only an intent that carries one, so a plain link tapped in
+                 another app (no type) never offers MDM, and web pages stay the browser's. -->
+            <intent-filter android:label="@string/app_name">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
         <!-- MDM's own interface (egui) draws in this activity; libmdm.so runs it (crates/android).
              Configuration changes reach the app instead of starting the activity again: its list
              and downloads stay as they are when the phone turns or the keyboard opens. All of
@@ -67,24 +96,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-            <!-- Share a link (a page's address, a text with links) to MDM. -->
-            <intent-filter>
-                <action android:name="android.intent.action.SEND" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="text/plain" />
-            </intent-filter>
-            <!-- A file's link handed to MDM with its type, of any type: a browser's "open the
-                 download with another app" (Firefox for Android's) asks for one. A filter that
-                 names a type matches only an intent that carries one, so a plain link tapped in
-                 another app (no type) never offers MDM, and web pages stay the browser's. -->
-            <intent-filter android:label="@string/app_name">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="http" />
-                <data android:scheme="https" />
-                <data android:mimeType="*/*" />
             </intent-filter>
             <!-- A web page's link (no type), with MDM picked as the browser or set as the default
                  one: it opens in MDM's own browser (BrowserActivity, through MainActivity, so the

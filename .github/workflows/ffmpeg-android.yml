@@ -6,6 +6,11 @@
 # 127.0.0.1 (adb reverse). The zips are this run's artifacts.
 name: ffmpeg for Android
 
+# The run's own title in the Actions list: what it builds and tests, and where it is.
+run-name: >-
+  ffmpeg for Android · ${{ github.ref_name }}
+  — NDK builds for arm64-v8a, armeabi-v7a and x86_64, emulator command tests
+
 on:
   push:
     branches: [main]

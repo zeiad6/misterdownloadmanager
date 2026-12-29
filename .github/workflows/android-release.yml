@@ -9,6 +9,12 @@
 # secret holds it. android/RELEASING.md says how.
 name: Android release
 
+# The run's own title in the Actions list: the version built (the input, or the ref), what it
+# makes, and where it stops (unsigned; the maintainer signs, android/RELEASING.md).
+run-name: >-
+  Android release · ${{ github.event.inputs.version_name || github.ref_name }}
+  — libmdm.so per ABI, Play AAB and full APKs, provenance, emulator smoke test
+
 on:
   push:
     tags: ["v*"]

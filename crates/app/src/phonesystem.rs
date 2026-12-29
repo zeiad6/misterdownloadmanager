@@ -736,8 +736,8 @@ impl App {
     }
 
     /// A page's frame: its surface, its top bar (Back, `title`, `actions`), `body` scrolled under
-    /// it. The body's answer, the bar's.
-    fn system_frame<R>(
+    /// it. The body's answer, the bar's. The Storage page (phonestats.rs) draws itself in it too.
+    pub(super) fn system_frame<R>(
         ui: &mut Ui,
         full: egui::Rect,
         id: &str,

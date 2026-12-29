@@ -42,6 +42,19 @@ desktop browser's private window).
 Tabs you aren't looking at keep their place: after a while they let their page go to save
 memory, and load it again when you come back to them.
 
+## Sharing a link to MDM
+
+When another app shares a link with MDM, a sheet asks what to do with it before the app starts:
+**Add to Downloads** hands the shared text to MDM's **Add link** (so every link in it can be
+chosen, as before), and **Open in MDM Browser** opens an `http` or `https` address in this
+browser. The sheet names the site the browser action will open, dims an action the shared text
+can't do (no link to download, or no web address to open), and says so when neither can be had.
+It shows the shared text in up to three lines and closes on **Cancel** or a tap outside it.
+
+Only `http` and `https` addresses with a host reach the browser; other schemes (`file:`,
+`content:`, `javascript:`) never do. The sheet reads the shared text once and passes only the
+text or the checked address on to MDM's own screen with an explicit intent.
+
 ## Downloads and videos
 
 When a page starts a download, MDM shows its file name and size; tap **Download** and it goes to

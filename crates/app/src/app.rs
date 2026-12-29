@@ -1287,14 +1287,20 @@ enum Popup {
 pub(crate) mod phone;
 #[path = "phonedl.rs"]
 pub(crate) mod phonedl;
+#[path = "phonefiles.rs"]
+pub(crate) mod phonefiles;
 #[path = "phoneforms.rs"]
 pub(crate) mod phoneforms;
 #[path = "phoneoptions.rs"]
 pub(crate) mod phoneoptions;
 #[path = "phonesettings.rs"]
 pub(crate) mod phonesettings;
+#[path = "phonestats.rs"]
+pub(crate) mod phonestats;
 #[path = "phonesystem.rs"]
 pub(crate) mod phonesystem;
+#[path = "phonetools.rs"]
+pub(crate) mod phonetools;
 #[path = "phonetorrent.rs"]
 pub(crate) mod phonetorrent;
 
@@ -4601,6 +4607,13 @@ impl App {
             "phone-tab" => {
                 if let Some(t) = phone::Tab::named(tab) {
                     phone::set_tab(ctx, t);
+                }
+            }
+            // A page one of the phone's pages pushes, named for screenshots and checks:
+            // `phone-page:stats` (the Storage page, as the Tools page's row opens it).
+            "phone-page" => {
+                if tab == "stats" {
+                    self.phone_open(phone::PhonePage::Stats);
                 }
             }
             // The phone's parts on their review page (phonekit), with one of its floating parts

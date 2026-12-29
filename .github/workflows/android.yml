@@ -16,6 +16,11 @@
 # manual runs always do.
 name: Android
 
+# The run's own title in the Actions list: what it builds and checks, and where it is.
+run-name: >-
+  Android · ${{ github.event_name == 'pull_request' && format('PR #{0}', github.event.pull_request.number) || github.ref_name }}
+  — both editions built, emulator smoke test, phone screenshots
+
 on:
   push:
     branches: [main]

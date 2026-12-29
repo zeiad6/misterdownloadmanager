@@ -14,6 +14,21 @@
         <item name="android:windowBackground">@drawable/launch</item>
     </style>
 
+    <!-- A link shared to MDM (ShareActivity): a transparent sheet over the app it came from,
+         rising from the bottom, in the app's own colours (values-night for dark). -->
+    <style name="Theme.Mdm.Share" parent="Theme.Mdm">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowAnimationStyle">@style/Animation.Mdm.Share</item>
+    </style>
+
+    <style name="Animation.Mdm.Share" parent="@android:style/Animation.Dialog">
+        <item name="android:windowEnterAnimation">@anim/share_in</item>
+        <item name="android:windowExitAnimation">@anim/share_out</item>
+    </style>
+
     <!-- Android's time picker (a queue's start and stop times) in the app's own colours. -->
     <style name="Theme.Mdm.TimePicker" parent="android:Theme.Material.Light.Dialog">
         <item name="android:colorAccent">@color/mdm_primary</item>

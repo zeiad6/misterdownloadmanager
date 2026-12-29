@@ -207,8 +207,10 @@ orientation or resizing, on every release ([RELEASING.md](RELEASING.md)).
   of MDM's interface size
 - Links in: Share (text with links), a file's link opened with MDM (also a browser's "open the
   download with another app", such as Firefox for Android's), a magnet, a `.torrent` opened or
-  shared; files out: **Open**, **Open with...**, **Share...** and **Open folder** through
-  Android's apps
+  shared; a shared link or typed link first shows `ShareActivity`'s sheet — **Add to Downloads**
+  (MDM's Add link) or **Open in MDM Browser** (an `http`/`https` address with a host, checked by
+  `ShareLink`) — and only the chosen action reaches `MainActivity`; files out: **Open**,
+  **Open with...**, **Share...** and **Open folder** through Android's apps
 - Sign-ins in Android's keystore, the Scheduler's exact alarms, the clipboard
 - The **...** buttons through Android's pickers: a folder on the phone's storage (or a card), a
   file to open copied into the app's cache (16 MB at most), a file to save in a folder picked

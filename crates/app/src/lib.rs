@@ -57,6 +57,8 @@ mod pacfetch;
 mod palette;
 mod phonefiletree;
 mod phonekit;
+mod phonelink;
+mod phonepreview;
 mod phonesel;
 mod playlistdlg;
 mod preview;
