@@ -8,7 +8,8 @@
 //! page's scripts are never run.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use url::Url;
 
@@ -39,6 +40,86 @@ impl Preview {
     /// Whether the page stated anything at all.
     pub fn is_empty(&self) -> bool {
         self.title.is_none() && self.description.is_none() && self.site.is_none()
+    }
+}
+
+/// How long a preview read once is kept before its page is asked again.
+pub const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// The most previews kept at once: adding another drops the oldest.
+const CACHE_MAX: usize = 16;
+
+/// Previews read before, by address and time, so opening the sheet again or coming back to an
+/// address doesn't ask the page a second time. The sheet's Reload forgets one at once.
+#[derive(Default)]
+pub struct Cache {
+    entries: Vec<Entry>,
+}
+
+struct Entry {
+    url: String,
+    preview: Preview,
+    at: Instant,
+}
+
+impl Cache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The preview read for `url` less than [`CACHE_TTL`] before `now`.
+    pub fn get(&self, url: &Url, now: Instant) -> Option<Preview> {
+        let key = url.as_str();
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.url == key && now.saturating_duration_since(e.at) < CACHE_TTL)
+            .map(|e| e.preview.clone())
+    }
+
+    /// Keep `preview` for `url`, replacing any entry for it; expired entries are dropped, and
+    /// the oldest once [`CACHE_MAX`] are held.
+    pub fn put(&mut self, url: &Url, preview: Preview, now: Instant) {
+        let key = url.as_str();
+        self.entries
+            .retain(|e| e.url != key && now.saturating_duration_since(e.at) < CACHE_TTL);
+        while self.entries.len() >= CACHE_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push(Entry {
+            url: key.to_owned(),
+            preview,
+            at: now,
+        });
+    }
+
+    /// Forget `url`'s preview, so its page is asked again.
+    pub fn forget(&mut self, url: &Url) {
+        self.entries.retain(|e| e.url != url.as_str());
+    }
+}
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::new()))
+}
+
+/// The preview read for `url` within [`CACHE_TTL`], when there is one.
+pub fn cached(url: &Url) -> Option<Preview> {
+    cache().lock().ok()?.get(url, Instant::now())
+}
+
+/// Remember `preview` for `url`.
+pub fn remember(url: &Url, preview: &Preview) {
+    if let Ok(mut c) = cache().lock() {
+        c.put(url, preview.clone(), Instant::now());
+    }
+}
+
+/// Forget the preview read for `url`: its page is asked again (the sheet's Reload).
+pub fn forget(url: &Url) {
+    if let Ok(mut c) = cache().lock() {
+        c.forget(url);
     }
 }
 
@@ -658,5 +739,48 @@ mod tests {
     fn quoted_and_unquoted_attributes_are_read() {
         let page = "<meta content='A \"quoted\" line' property=og:title>";
         assert_eq!(parse(page).title.as_deref(), Some("A \"quoted\" line"));
+    }
+
+    #[test]
+    fn previews_are_cached_until_forgotten_or_expired() {
+        let url = u("https://example.com/a");
+        let other = u("https://example.com/b");
+        let preview = Preview {
+            title: Some("A".into()),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut cache = Cache::new();
+        assert_eq!(cache.get(&url, now), None);
+        cache.put(&url, preview.clone(), now);
+        assert_eq!(cache.get(&url, now), Some(preview.clone()));
+        assert_eq!(cache.get(&other, now), None);
+        // Fresh just before the TTL, gone at it.
+        assert_eq!(
+            cache.get(&url, now + CACHE_TTL - Duration::from_secs(1)),
+            Some(preview.clone())
+        );
+        assert_eq!(cache.get(&url, now + CACHE_TTL), None);
+        cache.forget(&url);
+        assert_eq!(cache.get(&url, now), None);
+    }
+
+    #[test]
+    fn the_cache_keeps_a_few_and_drops_the_oldest() {
+        let now = Instant::now();
+        let mut cache = Cache::new();
+        let mut last = None;
+        for i in 0..CACHE_MAX + 2 {
+            let url = u(&format!("https://example.com/{i}"));
+            let preview = Preview {
+                title: Some(format!("{i}")),
+                ..Default::default()
+            };
+            cache.put(&url, preview, now);
+            last = Some(url);
+        }
+        let first = u("https://example.com/0");
+        assert_eq!(cache.get(&first, now), None);
+        assert!(cache.get(&last.unwrap(), now).is_some());
     }
 }

@@ -55,6 +55,21 @@ Only `http` and `https` addresses with a host reach the browser; other schemes (
 `content:`, `javascript:`) never do. The sheet reads the shared text once and passes only the
 text or the checked address on to MDM's own screen with an explicit intent.
 
+## A link's preview in Add link
+
+While you type or paste a web address in **Add link**, the sheet reads the page's own head for a
+preview card: its title (`<title>`, Open Graph or Twitter title), description and site name,
+showing the page's domain and kind above them, with **Copy link**, **Share link** and **Reload**
+on the card. It reads only tags, never runs the page's scripts: a page that states nothing, can't
+be reached or is too big shows **Preview unavailable** with **Retry** instead of made-up words.
+
+The page is read with MDM's own engine, at most 256 KiB and 8 seconds, following up to six
+redirects one hop at a time. Every address it asks must be on the public internet: loopback,
+private, link-local and local names never are, and a redirect that leads to one is refused. A
+page read is kept for ten minutes and shown again without asking; **Reload** forgets it and asks
+the page again. Changing the address drops an answer that was still on its way, so a slower page
+can't replace the one now in the box.
+
 ## Downloads and videos
 
 When a page starts a download, MDM shows its file name and size; tap **Download** and it goes to

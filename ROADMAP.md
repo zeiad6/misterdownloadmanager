@@ -678,8 +678,10 @@ Everything below ships together, in version 0.6.0, the next release.
   Browser** (an `http`/`https` address with a host, checked by `ShareLink`) — dimming what the text can't
   do and saying when it has no link at all
 - ✅ Android: Add a link previews the page's own title, description and site name (its tags, no scripts),
-  names the link's kind under the address, and has a globe beside the box for MDM's browser; a page that
-  can't be read or says nothing shows no preview rather than made-up metadata
+  its domain and kind, with **Copy link**, **Share link** and **Reload** on the card, keeps a page read
+  for ten minutes (Reload asks it again), names the link's kind under the address, and has a globe
+  beside the box for MDM's browser; a page that can't be read or says nothing shows no preview rather
+  than made-up metadata, and only public internet addresses are asked (never this phone's own network)
 - ✅ Android browser: 48 dp buttons and tab segments, a labelled find field that moves to the next match
   from the keyboard, polite live regions for messages, and switch and radio rows that report their state
   to TalkBack

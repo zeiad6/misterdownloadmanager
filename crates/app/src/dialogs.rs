@@ -2422,10 +2422,15 @@ impl FileInfo {
     /// Read the page's preview in the background: its own tags, bounded and checked
     /// (`crate::phonepreview`). `ctx` is woken when the answer lands.
     fn start_preview(&mut self, ctx: &egui::Context) {
+        let url = self.url.clone();
+        // A page read a moment ago isn't asked again; Reload forgets it.
+        if let Some(preview) = crate::phonepreview::cached(&url) {
+            self.preview = PagePreview::Ready { url, preview };
+            return;
+        }
         let slot: PreviewSlot = Arc::new(Mutex::new(None));
         let (slot, land, ctx) = (slot.clone(), slot.clone(), ctx.clone());
         let (headers, opts) = (self.request.headers.clone(), self.request.opts.clone());
-        let url = self.url.clone();
         let asked = url.clone();
         let task = self.rt.spawn(async move {
             let parts = crate::app::RequestParts { headers, opts };
@@ -2462,10 +2467,13 @@ impl FileInfo {
         };
         if let Some(res) = came {
             self.preview = match res {
-                Ok(Some(preview)) => PagePreview::Ready {
-                    url: self.url.clone(),
-                    preview,
-                },
+                Ok(Some(preview)) => {
+                    crate::phonepreview::remember(&self.url, &preview);
+                    PagePreview::Ready {
+                        url: self.url.clone(),
+                        preview,
+                    }
+                }
                 _ => PagePreview::Unavailable {
                     url: self.url.clone(),
                 },
@@ -3779,6 +3787,9 @@ impl FileInfo {
                 if page {
                     let inner = w - 24.0;
                     let mut retry = false;
+                    let mut copy_link = false;
+                    let mut share_link = false;
+                    let mut reload = false;
                     match &self.preview {
                         PagePreview::Loading { url, .. } if *url == self.url => {
                             let g = kit::layout(
@@ -3813,6 +3824,24 @@ impl FileInfo {
                                     1,
                                 ));
                             }
+                            // The page's domain and what it is (a web page; previews are only
+                            // read for pages), as the sheet's own words.
+                            let host = url.host_str().unwrap_or_default();
+                            if !host.is_empty() {
+                                let line = format!(
+                                    "{} · {}",
+                                    host,
+                                    crate::phonelink::Kind::WebPage.label()
+                                );
+                                lines.push(kit::layout(
+                                    ui,
+                                    &crate::i18n::isolate(&line),
+                                    Type::LabelMedium.font(),
+                                    t.on_surface_variant,
+                                    inner,
+                                    1,
+                                ));
+                            }
                             if let Some(s) = preview.title.as_deref() {
                                 lines.push(kit::layout(
                                     ui,
@@ -3837,7 +3866,10 @@ impl FileInfo {
                                 let gap = 4.0;
                                 let inner_h: f32 = lines.iter().map(|g| g.size().y).sum::<f32>()
                                     + gap * (lines.len().saturating_sub(1) as f32);
-                                let h = inner_h + 24.0;
+                                // A row under the words: copy the link, share it, read the page
+                                // again (forgetting what was read before).
+                                let row_h = 48.0;
+                                let h = 12.0 + inner_h + 4.0 + row_h + 4.0;
                                 let card = winui::rect(at(pad, y, w, h));
                                 ui.painter().rect_filled(card, 12.0, t.container);
                                 let mut ly = y + 12.0;
@@ -3851,6 +3883,37 @@ impl FileInfo {
                                     );
                                     ly += gh + gap;
                                 }
+                                let by = y + 12.0 + inner_h + 4.0 + row_h / 2.0;
+                                let copy = kit::icon_button(
+                                    ui,
+                                    egui::pos2(kit::start_x(card, 36.0), by),
+                                    egui::Id::unique((own("file-info-preview-copy"), "phone")),
+                                    Ico::Copy,
+                                    // i18n: the phone's Add a link sheet: the preview card's button that copies the address
+                                    crate::i18n::t("Copy link"),
+                                    t.on_surface_variant,
+                                );
+                                copy_link = copy.clicked();
+                                let share = kit::icon_button(
+                                    ui,
+                                    egui::pos2(kit::start_x(card, 84.0), by),
+                                    egui::Id::unique((own("file-info-preview-share"), "phone")),
+                                    Ico::Share,
+                                    // i18n: the phone's Add a link sheet: the preview card's button that shares the address
+                                    crate::i18n::t("Share link"),
+                                    t.on_surface_variant,
+                                );
+                                share_link = share.clicked();
+                                let again = kit::icon_button(
+                                    ui,
+                                    egui::pos2(kit::start_x(card, 132.0), by),
+                                    egui::Id::unique((own("file-info-preview-reload"), "phone")),
+                                    Ico::Retry,
+                                    // i18n: the phone's Add a link sheet: the preview card's button that reads the page again
+                                    crate::i18n::t("Reload"),
+                                    t.on_surface_variant,
+                                );
+                                reload = again.clicked();
                                 y += h + 8.0;
                             }
                         }
@@ -3887,7 +3950,25 @@ impl FileInfo {
                         }
                         _ => {}
                     }
-                    if retry {
+                    if copy_link {
+                        crate::copy_text(ui.ctx(), self.url.to_string());
+                    }
+                    if share_link {
+                        // Android's own share sheet with the address; elsewhere (the desk's
+                        // phone preview) the clipboard, as the copy button.
+                        #[cfg(target_os = "android")]
+                        {
+                            let _ = crate::android::query("shareText", Some(self.url.as_str()));
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            crate::copy_text(ui.ctx(), self.url.to_string());
+                        }
+                    }
+                    if reload {
+                        crate::phonepreview::forget(&self.url);
+                    }
+                    if retry || reload {
                         self.start_preview(ui.ctx());
                     }
                 }

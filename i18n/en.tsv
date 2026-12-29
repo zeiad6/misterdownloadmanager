@@ -1658,7 +1658,8 @@
 #. button in the Options window; text in phoneoptions.rs
 #. button: copy the sign-in code
 	Copy code	Copy code
-#. text in phonebrowser.rs
+#. text in a dialog box; text in phonebrowser.rs
+#. the phone's Add a link sheet: the preview card's button that copies the address
 #. the phone's browser: a link's long-press sheet: copy its address
 	Copy link	Copy link
 #. text in phonedl.rs
@@ -5179,7 +5180,8 @@
 #. text in rssdlg.rs
 #. RSS feeds window, Download rules: the two boxes above hold regular expressions
 	Regular expressions	Regular expressions
-#. text in phonebrowser.rs
+#. text in a dialog box; text in phonebrowser.rs
+#. the phone's Add a link sheet: the preview card's button that reads the page again
 #. the phone's browser: a button, load the page again
 	Reload	Reload
 #. text in extracting archives (a download's log, the Archive password window)
@@ -5611,7 +5613,8 @@
 #. text in phone.rs
 #. the phone's empty list, under "No downloads yet"
 	Share a link to Mister Download Manager from any app, or copy it and tap Add link.	Share a link to Mister Download Manager from any app, or copy it and tap Add link.
-#. text in phonebrowser.rs
+#. text in a dialog box; text in phonebrowser.rs
+#. the phone's Add a link sheet: the preview card's button that shares the address
 #. the phone's browser: a link's long-press sheet: share its address
 	Share link	Share link
 #. text in phonesettings.rs
