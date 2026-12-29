@@ -218,6 +218,51 @@ in_front() {
   grep -q "$PKG" <<< "$top"
 }
 
+# Which of MDM's activities is in front, by its class name.
+component_in_front() {
+  local top
+  top=$(adb shell dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity' || true)
+  grep -q "$1" <<< "$top"
+}
+main_in_front() { component_in_front "com.misterdownloadmanager.android.MainActivity"; }
+share_in_front() { component_in_front "com.misterdownloadmanager.android.ShareActivity"; }
+browser_in_front() { component_in_front "com.misterdownloadmanager.android.BrowserActivity"; }
+
+# The views the share sheet draws (Android views, not egui's one surface): uiautomator's tree
+# as XML, for its labels and the middle of a row, which `input tap` presses.
+ui_dump() {
+  adb shell uiautomator dump /sdcard/mdm-ui.xml > /dev/null 2>&1 || return 1
+  adb exec-out cat /sdcard/mdm-ui.xml 2>/dev/null | tr -d '\r'
+}
+ui_shows() { # text
+  local xml
+  xml=$(ui_dump) || return 1
+  grep -qF "$1" <<< "$xml"
+}
+ui_center() { # text
+  ui_dump | python3 -c '
+import re, sys, xml.etree.ElementTree as ET
+want = sys.argv[1]
+root = ET.fromstring(sys.stdin.read().lstrip("\ufeff"))
+for node in root.iter():
+    if want in (node.get("text") or ""):
+        m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds") or "")
+        if m:
+            x1, y1, x2, y2 = map(int, m.groups())
+            print((x1 + x2) // 2, (y1 + y2) // 2)
+            break
+else:
+    sys.exit(1)
+' "$1"
+}
+ui_tap() { # text
+  local xy
+  xy=$(ui_center "$1") || fail "no \"$1\" on the screen"
+  # The middle of the view
+  # shellcheck disable=SC2086
+  adb shell input tap $xy
+}
+
 # The app's process is there.
 app_running() { adb shell pidof "$PKG" > /dev/null; }
 # The app has a notification.
@@ -565,6 +610,56 @@ fi
 adb shell am start -n "$PKG/$ACTIVITY"
 sleep 2
 
+echo "== a link shared to MDM: the sheet offers Add to Downloads and Open in MDM Browser"
+# From a cold start (the app's process not running): the sheet draws on its own, hands Add to
+# Downloads to the app's own Add link (the shared text with its link), and never downloads by
+# itself.
+adb shell am force-stop "$PKG"
+sleep 1
+SHARED_TEXT="Look at this page http://10.0.2.2:8090/page?title=shared%20sheet"
+adb shell am start -n "$PKG/com.misterdownloadmanager.android.ShareActivity" \
+  -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "$(device_arg "$SHARED_TEXT")" > /dev/null
+wait_for 30 ui_shows "Share to MDM" || fail "the share sheet didn't open for a shared link"
+wait_for 10 ui_shows "Add to Downloads" || fail "the share sheet offers no Add to Downloads"
+wait_for 10 ui_shows "Open in MDM Browser" || fail "the share sheet offers no Open in MDM Browser"
+ui_shows "10.0.2.2" || fail "the share sheet names no host for the shared link"
+shot full-share-sheet
+before=$(dl_files | wc -l)
+ui_tap "Add to Downloads"
+wait_for 60 main_in_front || fail "Add to Downloads didn't open MDM's screen"
+sleep 4
+shot full-share-added
+after=$(dl_files | wc -l)
+[ "$after" = "$before" ] || fail "Add to Downloads downloaded the link instead of opening MDM's Add link ($before -> $after files)"
+echo "share sheet: Add to Downloads opened MDM with the link, nothing downloaded ($after files)"
+
+# Open in MDM Browser: the shared address in MDM's own browser.
+adb shell am start -n "$PKG/com.misterdownloadmanager.android.ShareActivity" \
+  -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "$(device_arg "$SHARED_TEXT")" > /dev/null
+wait_for 30 ui_shows "Share to MDM" || fail "the share sheet didn't open for the browser action"
+ui_tap "Open in MDM Browser"
+wait_for 60 browser_in_front || fail "Open in MDM Browser didn't open MDM's browser"
+sleep 4
+shot full-share-browser
+adb shell am start -n "$PKG/$ACTIVITY" > /dev/null
+wait_for 30 main_in_front || fail "MDM's screen didn't come back after its browser"
+
+# A shared text with no link: the sheet says so, Add to Downloads does nothing, Cancel closes it.
+adb shell am start -n "$PKG/com.misterdownloadmanager.android.ShareActivity" \
+  -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "$(device_arg "just words, no link at all")" > /dev/null
+wait_for 30 ui_shows "No link to download or open in this text." \
+  || fail "the share sheet didn't say the text holds no link"
+shot full-share-nolink
+ui_tap "Add to Downloads"
+sleep 2
+share_in_front || fail "Add to Downloads closed the sheet for a text with no link"
+ui_tap "Cancel"
+wait_for 15 main_in_front || fail "Cancel didn't close the share sheet"
+sleep 2
+
 app_log > "$OUT/full-app.log"
 adb logcat -d > "$OUT/full-logcat.txt" || true
 no_crash full
@@ -598,6 +693,23 @@ sleep 2
 shot 10-play-refuses-youtube
 notes > "$OUT/play-notifications.txt"
 [ -s "$OUT/play-notifications.txt" ] && fail "the Play edition started a download for YouTube"
+
+echo "== the Play edition: the share sheet opens on a link and its browser action opens the browser"
+adb shell am start -n "$PKG/com.misterdownloadmanager.android.ShareActivity" \
+  -a android.intent.action.SEND -t text/plain \
+  --es android.intent.extra.TEXT "$(device_arg "Watch this https://www.youtube.com/watch?v=aqz-KE-bpKQ")" > /dev/null
+wait_for 30 ui_shows "Share to MDM" || fail "the Play edition's share sheet didn't open"
+wait_for 10 ui_shows "Add to Downloads" || fail "the Play edition's share sheet offers no Add to Downloads"
+wait_for 10 ui_shows "Open in MDM Browser" || fail "the Play edition's share sheet offers no Open in MDM Browser"
+ui_shows "www.youtube.com" || fail "the Play edition's share sheet names no host"
+shot play-share-sheet
+ui_tap "Open in MDM Browser"
+wait_for 60 browser_in_front || fail "the Play edition's share sheet didn't open MDM's browser"
+sleep 4
+shot play-share-browser
+adb shell am start -n "$PKG/$ACTIVITY" > /dev/null
+wait_for 30 main_in_front || fail "the Play edition's screen didn't come back after its browser"
+sleep 2
 
 echo "== the Play edition: downloads reach their names, in a folder it makes and one it found"
 # A folder another app made before (as a person's phone has them): the PDF goes into it. The

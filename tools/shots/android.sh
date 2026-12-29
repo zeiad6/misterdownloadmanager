@@ -49,6 +49,14 @@ share() {
   sleep 4
 }
 
+# A link shared to MDM from another app: the share sheet opens over it.
+sheet() {
+  adb shell am start -n "$PKG/com.misterdownloadmanager.android.ShareActivity" \
+    -a android.intent.action.SEND -t text/plain \
+    --es android.intent.extra.TEXT "$(device_arg "Look at this page https://example.com/watch?v=1")" > /dev/null
+  sleep 3
+}
+
 # Whether no screen of the app is still to stop: each of its activities (a `* Hist` record of the
 # full dump, which ends at the next `* ` line) has told the system it stopped (`mAppStopped=true`),
 # or it has none.
@@ -123,6 +131,9 @@ screens() {
   share "$LAB/gen/352M/blender-5.0-linux-x64-copy.tar.xz"
   shot "$tag-addlink"
   back
+  sheet
+  shot "$tag-sheet"
+  back
   show progress 5
   shot "$tag-details"
   back
@@ -184,6 +195,9 @@ for lang in en de ar; do
       shot "tablet-$m-main"
       share "$LAB/gen/352M/blender-5.0-linux-x64-copy.tar.xz"
       shot "tablet-$m-addlink"
+      back
+      sheet
+      shot "tablet-$m-sheet"
       back
     done
     night no
