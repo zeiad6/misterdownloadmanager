@@ -575,6 +575,7 @@ shows what each one did.
 <!-- contributors:start (python tools/contributors.py readme) -->
 <p>
 <a href="https://github.com/AzureKnigh7" title="AzureKnigh7"><img src="art/contributors/azureknigh7.png" width="48" height="48" alt="AzureKnigh7"></a>
+<a href="https://github.com/zeiad6" title="zeiad6"><img src="art/contributors/zeiad6.png" width="48" height="48" alt="zeiad6"></a>
 <a href="https://github.com/specailm5" title="specailm5"><img src="art/contributors/specailm5.png" width="48" height="48" alt="specailm5"></a>
 <a href="https://github.com/osunday" title="osunday"><img src="art/contributors/osunday.png" width="48" height="48" alt="osunday"></a>
 <a href="https://github.com/SwiftyPop" title="SwiftyPop"><img src="art/contributors/swiftypop.png" width="48" height="48" alt="SwiftyPop"></a>
