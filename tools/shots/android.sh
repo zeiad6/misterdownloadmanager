@@ -245,7 +245,7 @@ talkback() {
     adb shell cat /sdcard/mdm-a11y.xml > "$OUT/talkback-$screen.xml"
     adb shell rm /sdcard/mdm-a11y.xml
     shot "talkback-$screen"
-    for name in Home Downloads Browser Queues Settings "Add link"; do
+    for name in Home Downloads Browser Files Tools "Add link"; do
       [ "$screen" = settings ] && [ "$name" = "Add link" ] && continue
       grep -qE "(text|content-desc)=\"$name\"" "$OUT/talkback-$screen.xml" || missing="$missing $screen:'$name'"
     done
