@@ -23,11 +23,21 @@ object ShareLink {
     // Whitespace as Rust's `split_whitespace` reads it: Unicode spaces too (a no-break space in a shared line).
     private val SPACE = Regex("[\\s\\p{Z}]+")
 
-    /** [text] shared to MDM (ACTION_SEND's text), or null when it is blank. */
-    fun shared(text: String?): Shared? = analyze(text)
+    /**
+     * [text] shared to MDM (ACTION_SEND's text), or null when it is blank. When [text] is
+     * blank, the clipboard fallback ([ShareMeta.resolveText]'s [clipText], then [clipUri]) is
+     * the shared text instead, so a share that carried its text only as clipboard data is
+     * still offered.
+     */
+    fun shared(text: String?, clipText: String? = null, clipUri: String? = null): Shared? =
+        analyze(ShareMeta.resolveText(text, clipText, clipUri))
 
-    /** [data] of an address opened with MDM (ACTION_VIEW), or null when it is blank. */
-    fun opened(data: String?): Shared? = analyze(data)
+    /**
+     * [data] of an address opened with MDM (ACTION_VIEW), or null when it is blank, with the
+     * same clipboard fallback as [shared] when [data] is blank.
+     */
+    fun opened(data: String?, clipText: String? = null, clipUri: String? = null): Shared? =
+        analyze(ShareMeta.resolveText(data, clipText, clipUri))
 
     private fun analyze(raw: String?): Shared? {
         val text = raw?.trim().orEmpty()

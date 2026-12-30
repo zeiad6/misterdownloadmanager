@@ -427,12 +427,43 @@ class MainActivity : GameActivity() {
             torrent(file)
             return
         }
+        // The shared text (ACTION_SEND) or the opened address (ACTION_VIEW), each with the
+        // clipboard fallback when its own extra is blank (ShareMeta.resolveText).
+        val (clipText, clipUri) = clipFallback(intent)
         val text = when (intent?.action) {
-            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_VIEW -> intent.dataString
+            Intent.ACTION_SEND -> ShareMeta.resolveText(
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+                clipText,
+                clipUri,
+            )
+            Intent.ACTION_VIEW -> ShareMeta.resolveText(intent.dataString, clipText, clipUri)
             else -> null
         }
-        if (!text.isNullOrBlank()) nativeLinks(text)
+        if (intent != null && !text.isNullOrBlank()) {
+            if (intent.action == Intent.ACTION_SEND) {
+                // A share's metadata, as the sharing app supplied it and cleaned here (the
+                // app cleans again): its subject/title for the dialog's fallback title, and
+                // its validated MIME type. Absent or implausible values stay null.
+                nativeShare(
+                    text,
+                    ShareMeta.cleanTitle(intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)),
+                    ShareMeta.cleanTitle(intent.getCharSequenceExtra(Intent.EXTRA_TITLE)),
+                    ShareMeta.mime(intent.type),
+                )
+            } else {
+                nativeLinks(text)
+            }
+        }
+    }
+
+    /**
+     * [intent]'s first clipboard item's text and URI string, for the fallback when its text
+     * extra (or VIEW data) is blank. [ShareMeta.resolveText] decides which is used.
+     */
+    private fun clipFallback(intent: Intent?): Pair<String?, String?> {
+        val item = intent?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+            ?: return null to null
+        return item.text?.toString() to item.uri?.toString()
     }
 
     /** A shared `.torrent` (16 MB at most, [Picker.copyAtMost]) copied into the cache, its path to the app. */
@@ -627,6 +658,13 @@ class MainActivity : GameActivity() {
     private external fun nativeEditorAction()
 
     private external fun nativeLinks(text: String)
+
+    /**
+     * A share's text with the metadata its app supplied (subject, title, MIME type; null
+     * when absent or not plausible): each link goes to the app with that metadata for the
+     * dialog's fallback title/type (crates/android, crates/app/src/android.rs).
+     */
+    private external fun nativeShare(text: String, subject: String?, title: String?, mime: String?)
 
     /** The selection toolbar's tap (`cut`, `copy`, `paste`, `selectAll`, `closed`) or an app's text (`replace`). */
     private external fun nativeSelection(what: String, text: String?)

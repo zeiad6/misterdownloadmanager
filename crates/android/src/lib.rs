@@ -563,6 +563,36 @@ pub extern "system" fn Java_com_misterdownloadmanager_android_MainActivity_nativ
     .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+/// `MainActivity.nativeShare(text, subject, title, mime)`: text another app shared to MDM
+/// (ACTION_SEND) with the metadata it supplied with it, each nullable (cleaned here again, in
+/// `mdm_app::android::share_given`): its links go to the app with that metadata for the dialog.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_misterdownloadmanager_android_MainActivity_nativeShare<'local>(
+    mut env: jni::EnvUnowned<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+    subject: JString<'local>,
+    title: JString<'local>,
+    mime: JString<'local>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let text = text.try_to_string(env)?;
+        let given = |value: &JString<'local>| -> jni::errors::Result<Option<String>> {
+            if value.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(value.try_to_string(env)?))
+            }
+        };
+        let subject = given(&subject)?;
+        let title = given(&title)?;
+        let mime = given(&mime)?;
+        mdm_app::android::share_given(&text, subject.as_deref(), title.as_deref(), mime.as_deref());
+        Ok(())
+    })
+    .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 /// `StopReceiver.nativeStopAll()`: the service's notification's Stop All. The downloads stop at
 /// once, the app in front or not (`mdm_app::android::notices`).
 #[unsafe(no_mangle)]

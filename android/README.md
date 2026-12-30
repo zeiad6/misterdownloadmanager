@@ -209,8 +209,14 @@ orientation or resizing, on every release ([RELEASING.md](RELEASING.md)).
   download with another app", such as Firefox for Android's), a magnet, a `.torrent` opened or
   shared; a shared link or typed link first shows `ShareActivity`'s sheet — **Add to Downloads**
   (MDM's Add link) or **Open in MDM Browser** (an `http`/`https` address with a host, checked by
-  `ShareLink`) — and only the chosen action reaches `MainActivity`; files out: **Open**,
-  **Open with...**, **Share...** and **Open folder** through Android's apps
+  `ShareLink`) — and only the chosen action reaches `MainActivity`; when the shared text is
+  blank, the sheet falls back to the first ClipData item's text or URI, and for **Add to
+  Downloads** the sharing app's subject and validated MIME are passed on (subject only when
+  the page states no title; blank or implausible values ignored); the Add link preview card
+  shows the page's metadata (title, description, site name, canonical URL, thumbnail, favicon)
+  with **Open in browser**, **Copy link**, **Share link** and **Reload** (Start download only
+  for file-like previews); files out: **Open**, **Open with...**, **Share...** and
+  **Open folder** through Android's apps
 - Sign-ins in Android's keystore, the Scheduler's exact alarms, the clipboard
 - The **...** buttons through Android's pickers: a folder on the phone's storage (or a card), a
   file to open copied into the app's cache (16 MB at most), a file to save in a folder picked

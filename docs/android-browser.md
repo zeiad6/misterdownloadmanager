@@ -52,23 +52,49 @@ can't do (no link to download, or no web address to open), and says so when neit
 It shows the shared text in up to three lines and closes on **Cancel** or a tap outside it.
 
 Only `http` and `https` addresses with a host reach the browser; other schemes (`file:`,
-`content:`, `javascript:`) never do. The sheet reads the shared text once and passes only the
-text or the checked address on to MDM's own screen with an explicit intent.
+`content:`, `javascript:`) never do. The sheet reads the shared text once (the text extra, or
+for `ACTION_VIEW` the data) and passes only the text or the checked address on to MDM's own
+screen with an explicit intent. When that text is blank, the sheet falls back to the first
+ClipData item's text or URI.
+
+For **Add to Downloads**, the sharing app's subject and title (the subject preferred) and its
+validated MIME type are passed on to MDM's **Add link**: the title is only a fallback when the
+page states no title of its own, the MIME type is validated (`token/token`, lowercased, at
+most 100 characters) and never defaulted (otherwise the intent keeps `text/plain`); blank or
+implausible values are ignored, nothing is invented, and no stream or other extra travels
+on. MDM never downloads automatically; you confirm in Add link.
 
 ## A link's preview in Add link
 
 While you type or paste a web address in **Add link**, the sheet reads the page's own head for a
-preview card: its title (`<title>`, Open Graph or Twitter title), description and site name,
-showing the page's domain and kind above them, with **Copy link**, **Share link** and **Reload**
-on the card. It reads only tags, never runs the page's scripts: a page that states nothing, can't
-be reached or is too big shows **Preview unavailable** with **Retry** instead of made-up words.
+preview card. The page states its title (`og:title`, `twitter:title`, `<title>`), description
+(`og:description`, `description`, `twitter:description`), site name (`og:site_name`,
+`application-name`), canonical URL, Open Graph/Twitter preview image and favicon, plus the
+answer's MIME essence, `Content-Length` size and a sanitized `Content-Disposition` file name
+(for file-like answers). The card shows the thumbnail (when decoded), the favicon beside the
+header (when decoded), the site name, the domain, the kind and a meta line
+`host · kind · MIME` (HTML pages, for example, show `example.com · Web page · text/html`; a
+file-like answer shows its kind and MIME instead), the canonical URL when it differs from the
+address, the title (the page title, else the shared subject/title fallback) and the description.
+Actions on the card: **Open in browser**, **Copy link**, **Share link** and **Reload**, plus
+**Start download** on the card only for file-like previews (the sheet's bottom **Start
+download** remains for every address). It reads only tags, never runs the page's scripts: a
+page that states nothing, can't be reached or is too big shows **Preview unavailable** with
+**Try again** instead of made-up words, and a failed read shows "Preview couldn't be loaded"
+with **Try again** (a brief `HTTP <code>` detail only when controlled).
 
 The page is read with MDM's own engine, at most 256 KiB and 8 seconds, following up to six
 redirects one hop at a time. Every address it asks must be on the public internet: loopback,
 private, link-local and local names never are, and a redirect that leads to one is refused. A
-page read is kept for ten minutes and shown again without asking; **Reload** forgets it and asks
-the page again. Changing the address drops an answer that was still on its way, so a slower page
-can't replace the one now in the box.
+file-like answer is described from its headers only, its body is never downloaded, and an
+HTML page's byte length is not shown as a file size. The pictures (the thumbnail and the
+favicon) are fetched with the same public-internet and redirect guards but without the
+page's headers, cookies, Referer or session; they are raster images only (SVG refused), at
+most 2 MiB and 8 seconds each, at most 4 redirect hops, and are decoded to at most 480 px on
+the longest side (tiny favicons are not upscaled); they are never uploaded anywhere. A page
+read is kept for ten minutes (at most 16 kept at once) and shown again without asking;
+**Reload** forgets it and asks the page again. Changing the address drops an answer that was still on the way, so a slower
+page can't replace the one now in the box.
 
 ## Downloads and videos
 

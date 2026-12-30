@@ -676,12 +676,26 @@ Everything below ships together, in version 0.6.0, the next release.
   panel of its own with a hairline round it instead of a mark floating on the page
 - ✅ Android: a link shared to MDM opens a sheet first — **Add to Downloads** (Add link) or **Open in MDM
   Browser** (an `http`/`https` address with a host, checked by `ShareLink`) — dimming what the text can't
-  do and saying when it has no link at all
-- ✅ Android: Add a link previews the page's own title, description and site name (its tags, no scripts),
-  its domain and kind, with **Copy link**, **Share link** and **Reload** on the card, keeps a page read
-  for ten minutes (Reload asks it again), names the link's kind under the address, and has a globe
-  beside the box for MDM's browser; a page that can't be read or says nothing shows no preview rather
-  than made-up metadata, and only public internet addresses are asked (never this phone's own network)
+  do and saying when it has no link at all; when the shared text is blank, the sheet falls back to
+  the first ClipData item's text or URI, and for **Add to Downloads** the sharing app's subject and
+  title (the subject preferred) and its validated MIME type are passed on — the title only when
+  the page states no title, blank or implausible values ignored, nothing invented, no stream
+- ✅ Android: Add a link previews the page's own metadata — title, description, site name, canonical
+  URL, preview image, favicon and the answer's MIME essence, `Content-Length` size and a sanitized
+  `Content-Disposition` file name (for file-like answers) — for a preview card that shows the
+  thumbnail (when decoded), the favicon beside the header (when decoded), the site name, the domain,
+  the kind and a meta line `host · kind · MIME`, the canonical URL when it differs from the address,
+  the title (the page title, else the shared subject/title fallback) and the description; actions
+  **Open in browser**, **Copy link**, **Share link** and **Reload**, plus **Start download** on the
+  card only for file-like previews (the sheet's bottom **Start download** remains for every address);
+  states: a loading state, the success card, **Preview unavailable** with **Try again**, and a
+  "Preview couldn't be loaded" error state with **Try again** (a brief `HTTP <code>` detail only
+  when controlled); pictures are fetched without the page's headers, cookies, Referer or session,
+  are raster images only (SVG refused), at most 2 MiB and 8 seconds each, at most 4 redirect hops,
+  and are decoded to at most 480 px on the longest side; keeps a page read for ten minutes
+  (Reload asks it again), names the link's kind under the address, and has a globe beside the box
+  for MDM's browser; a page that can't be read or says nothing shows no preview rather than
+  made-up metadata, and only public internet addresses are asked (never this phone's own network)
 - ✅ Android browser: 48 dp buttons and tab segments, a labelled find field that moves to the next match
   from the keyboard, polite live regions for messages, and switch and radio rows that report their state
   to TalkBack

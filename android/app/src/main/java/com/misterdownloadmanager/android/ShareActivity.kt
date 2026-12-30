@@ -30,8 +30,11 @@ import androidx.core.view.WindowInsetsControllerCompat
  *
  * The activity is exported (the manifest's Share and typed link filters) and does not run the
  * app itself: both actions hand an explicit intent to [MainActivity], which starts the app or
- * passes the link to the one already running. Nothing from the incoming intent travels on but
- * the shared text or the validated web address.
+ * passes the link to the one already running. What travels on is only the resolved shared text
+ * (the text extra, or a clipboard-data text/URI fallback when that is blank) or the validated
+ * web address — and, for Add to Downloads only, the subject/title and MIME type the sharing
+ * app legitimately supplied with it, for the dialog's fallback use (see [ShareMeta]). No
+ * stream and no other extra travels on.
  */
 class ShareActivity : AppCompatActivity() {
     private lateinit var k: Tokens
@@ -49,14 +52,25 @@ class ShareActivity : AppCompatActivity() {
             finish()
             return
         }
+        val (clipText, clipUri) = clipFallback()
         val shared = if (action == Intent.ACTION_SEND) {
-            ShareLink.shared(intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString())
+            ShareLink.shared(
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString(),
+                clipText,
+                clipUri,
+            )
         } else {
-            ShareLink.opened(intent.dataString)
+            ShareLink.opened(intent.dataString, clipText, clipUri)
         }
+        // What the sharing app supplied with it, for Add to Downloads (cleaned on the app's
+        // side too): its subject/title as given and its validated MIME type. Nothing is
+        // invented when they are absent.
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+        val title = intent.getCharSequenceExtra(Intent.EXTRA_TITLE)?.toString()
+        val mime = ShareMeta.mime(intent.type)
         k = Tokens(this)
         setUpWindow()
-        build(shared)
+        build(shared, subject, title, mime)
     }
 
     /** The sheet's words and MDM's Look, when the native library can be read before the app runs. */
@@ -93,7 +107,7 @@ class ShareActivity : AppCompatActivity() {
         }
     }
 
-    private fun build(shared: ShareLink.Shared?) {
+    private fun build(shared: ShareLink.Shared?, subject: String?, title: String?, mime: String?) {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             layoutDirection = if (Browser.rtl) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
@@ -126,9 +140,9 @@ class ShareActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setMargins(0, k.dp(14), 0, k.dp(14))
         })
-        val title = k.label(tr("Share to MDM"), 22f).apply { setPaddingRelative(k.dp(24), 0, k.dp(24), k.dp(12)) }
-        ViewCompat.setAccessibilityHeading(title, true)
-        sheet.addView(title, k.matchWrap())
+        val heading = k.label(tr("Share to MDM"), 22f).apply { setPaddingRelative(k.dp(24), 0, k.dp(24), k.dp(12)) }
+        ViewCompat.setAccessibilityHeading(heading, true)
+        sheet.addView(heading, k.matchWrap())
 
         shared?.let { s ->
             val preview = k.label(summarize(s.text), 14f, k.muted).apply {
@@ -161,7 +175,7 @@ class ShareActivity : AppCompatActivity() {
             tr("Add to Downloads"),
             null,
             null,
-            if (canDownload && text != null) ({ addToDownloads(text) }) else null,
+            if (canDownload && text != null) ({ addToDownloads(text, subject, title, mime) }) else null,
         )
         if (!canDownload) grey(download)
         sheet.addView(download, k.matchWrap())
@@ -215,13 +229,32 @@ class ShareActivity : AppCompatActivity() {
         setOnClickListener { dismiss() }
     }
 
-    /** MDM's Add link for the shared text: the app's own Share handling (MainActivity.links). */
-    private fun addToDownloads(text: String) {
+    /**
+     * The incoming intent's first clipboard item's text and URI string, for the fallback when
+     * the text extra (or the VIEW data) is blank. [ShareLink] decides which of them is used;
+     * only the resolved text travels on, never the clip data itself.
+     */
+    private fun clipFallback(): Pair<String?, String?> {
+        val item = intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)
+            ?: return null to null
+        return item.text?.toString() to item.uri?.toString()
+    }
+
+    /**
+     * MDM's Add link for the shared text: the app's own Share handling (MainActivity.links),
+     * which opens the Download File Info for confirmation — nothing downloads on its own. The
+     * sharing app's subject/title travel on only when it actually supplied them (blank ones
+     * are dropped), and its MIME type only when it validated ([ShareMeta.mime]); otherwise
+     * the intent is, as before, text/plain. No stream or other extra is forwarded.
+     */
+    private fun addToDownloads(text: String, subject: String?, title: String?, mime: String?) {
         val i = Intent(this, MainActivity::class.java)
             .setAction(Intent.ACTION_SEND)
-            .setType("text/plain")
+            .setType(mime ?: "text/plain")
             .putExtra(Intent.EXTRA_TEXT, text)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (!subject.isNullOrBlank()) i.putExtra(Intent.EXTRA_SUBJECT, subject)
+        if (!title.isNullOrBlank()) i.putExtra(Intent.EXTRA_TITLE, title)
         launch(i)
     }
 

@@ -75,6 +75,18 @@ pub struct Command {
     /// From the browser: the size and type its own download had (no need to look them up).
     pub size: Option<u64>,
     pub mime: Option<String>,
+    /// A title another app shared with the link on Android (EXTRA_SUBJECT, else EXTRA_TITLE),
+    /// sanitized: shown only as a fallback when the page states no title of its own. Set
+    /// in-process by the Android app (crates/app/src/android.rs), never over this channel;
+    /// not in the published schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub shared_title: Option<String>,
+    /// The MIME type the sharing app supplied on Android (validated `type/subtype`), kept
+    /// for the dialog; never used as the browser's expected download type (`mime`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub shared_mime: Option<String>,
     /// From the browser: a form's download, re-sent as a POST with this body and its
     /// Content-Type (`post_type`).
     pub post: Option<String>,
@@ -1525,6 +1537,34 @@ mod tests {
         })
         .unwrap();
         assert!(!whole.contains("checksum"), "{whole}");
+    }
+
+    /// The Android share metadata (`shared_title`, `shared_mime`): absent in an older
+    /// sender's line it reads as none, unset it is not written, and set it travels whole.
+    /// It is never the browser's expected type (`mime`), which stays unset beside it.
+    #[test]
+    fn an_android_shares_metadata_is_optional() {
+        let old: Command = serde_json::from_str(r#"{"url":"https://x.test/a.zip"}"#).unwrap();
+        assert_eq!(
+            (old.shared_title.as_deref(), old.shared_mime.as_deref()),
+            (None, None)
+        );
+        let whole = serde_json::to_string(&old).unwrap();
+        assert!(!whole.contains("shared_title"), "{whole}");
+        assert!(!whole.contains("shared_mime"), "{whole}");
+        let shared = Command {
+            url: Some("https://x.test/a.zip".into()),
+            shared_title: Some("A page".into()),
+            shared_mime: Some("application/pdf".into()),
+            ..Default::default()
+        };
+        let back: Command = serde_json::from_str(&serde_json::to_string(&shared).unwrap()).unwrap();
+        assert_eq!(back.shared_title.as_deref(), Some("A page"));
+        assert_eq!(back.shared_mime.as_deref(), Some("application/pdf"));
+        assert_eq!(
+            back.mime, None,
+            "the browser's expected type is not set by it"
+        );
     }
 
     /// A running accept loop whose app is woken through `wake`: (port, received commands).

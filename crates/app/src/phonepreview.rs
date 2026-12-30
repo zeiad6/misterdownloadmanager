@@ -1,11 +1,14 @@
 //! A web page's preview for the phone's Add a link sheet: what the page itself says it is — its
-//! title, description and site name — read from its `<title>`, Open Graph and description tags.
+//! title, description, site name, canonical address, preview picture and icon — read from its
+//! `<title>`, Open Graph, description, canonical and icon tags, together with the answer's own
+//! `Content-Type`, `Content-Length` and `Content-Disposition` headers.
 //!
 //! Nothing here makes a value up: a field the page doesn't state stays empty, and a page that
 //! states nothing has no preview. The page is read with MDM's own engine (its TLS, proxies and
 //! options), bounded in bytes and time, and only when its address is a site on the internet —
 //! never this phone's own network (loopback, private or link-local addresses, local names). The
-//! page's scripts are never run.
+//! page's scripts are never run, and a non-HTML answer (a file) is never downloaded: its headers
+//! alone describe it.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
@@ -20,12 +23,28 @@ pub const MAX_BYTES: u64 = 256 * 1024;
 /// How long the page may take to answer before the preview is given up (the request cancelled).
 pub const TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The most bytes a preview picture (og:image or favicon) may be: a thumbnail, never the file.
+pub const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// How long a preview picture may take before its fetch is given up.
+pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// The most characters a preview's title, description and site name show.
 const TITLE_CHARS: usize = 120;
 const DESCRIPTION_CHARS: usize = 240;
 const SITE_CHARS: usize = 60;
 
-/// What a page says about itself ([`parse`]).
+/// The most characters kept for a canonical/image/icon address and for a header file name.
+const URL_MAX_CHARS: usize = 1024;
+const FILE_NAME_CHARS: usize = 160;
+
+/// With no Content-Type, the first bytes read to tell HTML from a file (the head's start).
+const SNIFF_PREFIX: u64 = 8 * 1024;
+
+/// A decoded preview picture is shrunk to this many pixels on its longest side.
+const THUMB_PX: u32 = 480;
+
+/// What a page says about itself ([`parse`], [`parse_at`]) and what its answer's headers say.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preview {
     /// Its title: `og:title`, else `twitter:title`, else `<title>`.
@@ -34,12 +53,37 @@ pub struct Preview {
     pub description: Option<String>,
     /// Its site's name: `og:site_name`, else `application-name`.
     pub site: Option<String>,
+    /// `<link rel="canonical">` resolved against the page's final URL; absolute http/https, no
+    /// credentials/fragment.
+    pub canonical: Option<String>,
+    /// og:image / og:image:url / og:image:secure_url / twitter:image resolved absolute
+    /// http/https URL.
+    pub image: Option<String>,
+    /// `<link rel="icon">` / shortcut icon / apple-touch-icon href resolved absolute
+    /// http/https URL.
+    pub favicon: Option<String>,
+    /// MIME essence from the response's Content-Type header, lowercase, without parameters
+    /// (e.g. "text/html", "application/pdf").
+    pub content_type: Option<String>,
+    /// Content-Length response header when present and a valid u64 (raw header value, never
+    /// invented).
+    pub content_length: Option<u64>,
+    /// Sanitized file name from Content-Disposition (filename / filename*), when present.
+    pub file_name: Option<String>,
 }
 
 impl Preview {
-    /// Whether the page stated anything at all.
+    /// Whether the page and its answer stated nothing at all.
     pub fn is_empty(&self) -> bool {
-        self.title.is_none() && self.description.is_none() && self.site.is_none()
+        self.title.is_none()
+            && self.description.is_none()
+            && self.site.is_none()
+            && self.canonical.is_none()
+            && self.image.is_none()
+            && self.favicon.is_none()
+            && self.content_type.is_none()
+            && self.content_length.is_none()
+            && self.file_name.is_none()
     }
 }
 
@@ -195,9 +239,22 @@ fn public_v4(v4: Ipv4Addr) -> bool {
 }
 
 /// Read what the page says about itself. Only its own tags count: scripts aren't executed and a
-/// `<meta>` or `<title>` inside one is ignored.
+/// `<meta>`, `<link>` or `<title>` inside one is ignored. Relative addresses (canonical, image,
+/// icon) stay empty because no base address is known; use [`parse_at`] for a fetched page.
+#[cfg(test)]
 pub fn parse(page: &str) -> Preview {
+    parse_with(page, None)
+}
+
+/// Read what the page says about itself, resolving relative canonical/image/icon addresses
+/// against `base` (the page's final URL after redirects).
+pub fn parse_at(page: &str, base: &Url) -> Preview {
+    parse_with(page, Some(base))
+}
+
+fn parse_with(page: &str, base: Option<&Url>) -> Preview {
     let mut metas: Vec<(String, String)> = Vec::new();
+    let mut links: Vec<(String, String)> = Vec::new();
     let mut title_tag: Option<String> = None;
     let bytes = page.as_bytes();
     let mut i = 0usize;
@@ -252,6 +309,20 @@ pub fn parse(page: &str) -> Preview {
                     }
                 }
             }
+            "link" => {
+                let attrs = attributes(&body[name_len..]);
+                let rel = attrs
+                    .iter()
+                    .find(|(k, _)| k == "rel")
+                    .map(|(_, v)| v.as_str());
+                let href = attrs
+                    .iter()
+                    .find(|(k, _)| k == "href")
+                    .map(|(_, v)| v.as_str());
+                if let (Some(rel), Some(href)) = (rel, href) {
+                    links.push((rel.to_owned(), href.to_owned()));
+                }
+            }
             "title" => {
                 if title_tag.is_none() {
                     let from = end + 1;
@@ -302,10 +373,223 @@ pub fn parse(page: &str) -> Preview {
     let site = meta("og:site_name")
         .or_else(|| meta("application-name"))
         .and_then(|v| clean(v, SITE_CHARS));
+    let canonical = links
+        .iter()
+        .filter(|(rel, _)| rel_has_token(rel, "canonical"))
+        .find_map(|(_, href)| resolve_ref(href, base));
+    let image = [
+        "og:image",
+        "og:image:url",
+        "og:image:secure_url",
+        "twitter:image",
+        "twitter:image:src",
+    ]
+    .iter()
+    .find_map(|key| {
+        metas
+            .iter()
+            .filter(|(k, _)| k == key)
+            .find_map(|(_, v)| resolve_ref(v, base))
+    });
+    let favicon = favicon_url(&links, base);
     Preview {
         title,
         description,
         site,
+        canonical,
+        image,
+        favicon,
+        ..Preview::default()
+    }
+}
+
+/// Whether a link's whitespace-separated `rel` tokens contain `token` (ASCII case-insensitive).
+/// Tokens match whole: `apple-touch-icon` is not the token `icon`.
+fn rel_has_token(rel: &str, token: &str) -> bool {
+    rel.split_whitespace()
+        .any(|t| t.eq_ignore_ascii_case(token))
+}
+
+/// The page's icon address: a plain `icon` / `shortcut icon` first (document order), then an
+/// Apple touch icon; each group's first address that resolves to a safe http(s) URL wins.
+fn favicon_url(links: &[(String, String)], base: Option<&Url>) -> Option<String> {
+    let plain = links
+        .iter()
+        .filter(|(rel, _)| rel_has_token(rel, "icon"))
+        .find_map(|(_, href)| resolve_ref(href, base));
+    plain.or_else(|| {
+        links
+            .iter()
+            .filter(|(rel, _)| {
+                rel_has_token(rel, "apple-touch-icon")
+                    || rel_has_token(rel, "apple-touch-icon-precomposed")
+            })
+            .find_map(|(_, href)| resolve_ref(href, base))
+    })
+}
+
+/// Resolve a tag's URL value against `base` (when known), keeping only an absolute http(s)
+/// address with a host. Entities are decoded first; the value is trimmed, rejected when it still
+/// holds whitespace or control characters, resolved, stripped of credentials and fragment, and
+/// capped. A relative value without a base, or a `javascript:`/`data:`/other scheme, is None.
+fn resolve_ref(raw: &str, base: Option<&Url>) -> Option<String> {
+    let decoded = decode_entities(raw);
+    let value = decoded.trim();
+    if value.is_empty() || value.chars().count() > URL_MAX_CHARS {
+        return None;
+    }
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let joined = match base {
+        Some(base) => base.join(value).ok()?,
+        None => Url::parse(value).ok()?,
+    };
+    clean_web_url(joined)
+}
+
+/// The safe, canonical string form of a resolved tag URL: http/https with a host, no
+/// credentials, no fragment, within [`URL_MAX_CHARS`].
+fn clean_web_url(mut url: Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    match url.host_str() {
+        Some(host) if !host.is_empty() => {}
+        _ => return None,
+    }
+    // A page's own tag must not carry the reader's credentials into the preview card.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    let s = url.as_str();
+    (s.chars().count() <= URL_MAX_CHARS).then(|| s.to_owned())
+}
+
+/// The MIME essence of a Content-Type value: lowercased `type/subtype` before any `;`
+/// parameter, trimmed; None when empty or not a plausible media type.
+fn mime_essence(raw: &str) -> Option<String> {
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.is_empty() || essence.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (typ, sub) = essence.split_once('/')?;
+    if typ.is_empty() || sub.is_empty() || sub.contains('/') {
+        return None;
+    }
+    let token = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '!' | '#'
+                    | '$'
+                    | '%'
+                    | '&'
+                    | '\''
+                    | '*'
+                    | '+'
+                    | '-'
+                    | '.'
+                    | '^'
+                    | '_'
+                    | '`'
+                    | '|'
+                    | '~'
+            )
+    };
+    if !typ.chars().all(token) || !sub.chars().all(token) {
+        return None;
+    }
+    Some(essence.to_ascii_lowercase())
+}
+
+/// Whether a (possibly parameter-bearing) Content-Type names HTML: `text/html` or XHTML.
+fn is_html_mime(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or(mime).trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// A Content-Length header value as a valid u64; None when absent, negative, empty or not a
+/// plain integer.
+fn parse_content_length(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok()
+}
+
+/// The safe file name a Content-Disposition header suggests: the engine's RFC 6266/8187
+/// decoding, its last path component, sanitized of control/bidi/illegal characters and capped;
+/// None when the header names nothing usable. Never invents a name from the URL.
+fn header_file_name(raw: &str) -> Option<String> {
+    let named = mdm_engine::naming::disposition_name(raw)?;
+    let tail = named.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    // A value of only dots, spaces and invisible format characters is not a file name.
+    let meaningful = tail
+        .chars()
+        .any(|c| !c.is_whitespace() && c != '.' && !mdm_engine::naming::is_format_char(c));
+    if !meaningful {
+        return None;
+    }
+    let clean = mdm_engine::naming::sanitize(tail);
+    if clean.is_empty() {
+        return None;
+    }
+    let capped: String = clean.chars().take(FILE_NAME_CHARS).collect();
+    let capped = capped.trim_end_matches(['.', ' ']).to_owned();
+    (!capped.is_empty()).then_some(capped)
+}
+
+/// Whether the first bytes of an answer look like HTML (after a UTF-8 BOM and whitespace):
+/// the doctype or one of the head's opening tags. Used only when the server sent no
+/// Content-Type, so a file's bytes are never parsed as a page.
+fn sniff_html(head: &[u8]) -> bool {
+    let mut b = head;
+    if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        b = rest;
+    }
+    while let Some((&c, rest)) = b.split_first() {
+        if c.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    const NEEDLES: &[&[u8]] = &[b"<!doctype html", b"<html", b"<head", b"<title", b"<meta"];
+    NEEDLES.iter().any(|needle| starts_with_ci(b, needle))
+}
+
+/// Whether `hay` starts with `needle`, ASCII case-insensitively.
+fn starts_with_ci(hay: &[u8], needle: &[u8]) -> bool {
+    hay.len() >= needle.len()
+        && hay[..needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+/// Read response chunks into `body` until it holds at least `limit` bytes or the answer ends.
+/// A chunk crossing the limit is cut and the limit is reported reached: an HTML preview parses
+/// the head it got, and the caller drops the response without reading the rest.
+async fn read_capped(
+    resp: &mut reqwest::Response,
+    body: &mut Vec<u8>,
+    limit: u64,
+) -> Result<bool, String> {
+    loop {
+        if body.len() as u64 >= limit {
+            return Ok(true);
+        }
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = (limit - body.len() as u64) as usize;
+                if chunk.len() >= room {
+                    body.extend_from_slice(&chunk[..room]);
+                    return Ok(true);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(e.to_string()),
+        }
     }
 }
 
@@ -520,15 +804,27 @@ async fn public_addresses(host: &str, port: u16) -> Option<Vec<IpAddr>> {
     all_public(&ips).then_some(ips)
 }
 
-/// Read a page's preview with MDM's own engine: at most `max` bytes and `wait`, at `url` with
-/// `parts` (the request's headers and options); `Ok(None)` when the address isn't a public site,
-/// a redirect leads to one that isn't, the page is bigger than `max`, or it states nothing usable;
-/// `Err` when the engine couldn't read it.
+/// Read a page's preview with MDM's own engine: at most `max` HTML bytes and `wait`, at `url`
+/// with `parts` (the request's headers and options).
+///
+/// Answers:
+/// - `Ok(None)` when the address isn't a public site, a redirect leads to one that isn't, a
+///   redirect's Location is missing/bad, the server answers 401/403, or the answer yields no
+///   usable metadata;
+/// - `Err("HTTP <code>")` for another non-2xx status (the sheet shows Error with Retry);
+/// - `Err("too many redirects")` after more than six redirect hops;
+/// - `Err("timed out")` when `wait` elapses;
+/// - `Err` for engine/network failures.
+///
+/// A non-HTML answer (its Content-Type says a file) is not downloaded: only its headers are
+/// returned. With no Content-Type, the first [`SNIFF_PREFIX`] bytes are sniffed for HTML; a body
+/// longer than `max` is cut at `max` and its partial head is parsed.
 ///
 /// The address's name is resolved here, and only when every address is on the public internet;
 /// the engine is then given those addresses for that name, so a second answer can't swap in a
 /// local one. Redirects are followed one hop at a time with the same check, and the request's
-/// headers are dropped when a hop changes host.
+/// headers are dropped when a hop changes host (same-host headers, including the session cookie,
+/// are kept).
 pub async fn fetch(
     url: Url,
     parts: crate::app::RequestParts,
@@ -536,7 +832,8 @@ pub async fn fetch(
     wait: Duration,
 ) -> Result<Option<Preview>, String> {
     use mdm_engine::download::hop_client;
-    use reqwest::header::LOCATION;
+    use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
+    /// Redirects followed at most (the first request plus this many hops).
     const MAX_HOPS: usize = 6;
     if !allowed(&url) {
         return Ok(None);
@@ -565,9 +862,10 @@ pub async fn fetch(
                 .send()
                 .await
                 .map_err(|e| e.to_string())?;
-            if resp.status().is_redirection() {
+            let status = resp.status();
+            if status.is_redirection() {
                 if hop == MAX_HOPS {
-                    return Ok(None);
+                    return Err("too many redirects".to_owned());
                 }
                 let next = resp
                     .headers()
@@ -578,37 +876,245 @@ pub async fn fetch(
                     return Ok(None);
                 };
                 if next.host_str() != url.host_str() {
+                    // Never send the page's headers/cookies to another host.
                     headers = reqwest::header::HeaderMap::new();
                 }
                 url = next;
                 continue;
             }
-            if !resp.status().is_success() {
+            // 401/403: a login or a refusal — the sheet shows Unavailable, not a retryable error.
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
                 return Ok(None);
             }
-            let mut body = Vec::new();
-            while body.len() as u64 <= max {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        body.extend_from_slice(&chunk);
-                        if body.len() as u64 > max {
-                            return Ok(None);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Err(e.to_string()),
-                }
+            if !status.is_success() {
+                return Err(format!("HTTP {}", status.as_u16()));
             }
-            let page = String::from_utf8_lossy(&body);
-            let preview = parse(&page);
+            // Header metadata is read before any body, so a file answer needs no body at all.
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(mime_essence);
+            let content_length = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_length);
+            let file_name = resp
+                .headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(header_file_name);
+            let metadata = Preview {
+                content_type,
+                content_length,
+                file_name,
+                ..Preview::default()
+            };
+            let html = metadata.content_type.as_deref().is_some_and(is_html_mime);
+            if metadata.content_type.is_some() && !html {
+                // A declared file type (PDF, zip, video…): never download it for a preview.
+                return Ok((!metadata.is_empty()).then_some(metadata));
+            }
+            let mut body = Vec::new();
+            if metadata.content_type.is_none() {
+                // No type: sniff a small prefix before deciding the bytes are a page.
+                let prefix_limit = max.min(SNIFF_PREFIX);
+                read_capped(&mut resp, &mut body, prefix_limit).await?;
+                if !sniff_html(&body) {
+                    // A file or anything not HTML: stop reading and report headers only.
+                    return Ok((!metadata.is_empty()).then_some(metadata));
+                }
+                read_capped(&mut resp, &mut body, max).await?;
+            } else {
+                read_capped(&mut resp, &mut body, max).await?;
+            }
+            // `url` is the final hop's address: the base for relative canonical/image/icon URLs.
+            let mut preview = parse_at(&String::from_utf8_lossy(&body), &url);
+            preview.content_type = metadata.content_type;
+            preview.content_length = metadata.content_length;
+            preview.file_name = metadata.file_name;
             return Ok((!preview.is_empty()).then_some(preview));
         }
         Ok(None)
     };
     match tokio::time::timeout(wait, work).await {
-        Ok(r) => r,
-        Err(_) => Ok(None),
+        Ok(result) => result,
+        Err(_) => Err("timed out".to_owned()),
     }
+}
+
+/// Fetch a picture a preview names (og:image or favicon) with the same per-hop SSRF guard as
+/// [`fetch`], but with none of the page's session: a fresh empty header map and a cookie-less
+/// client ([`hop_client`](mdm_engine::download::hop_client) strips the jar). `opts` carries MDM's
+/// network settings (proxy, DNS, TLS roots, user agent); no page header, cookie or Referer is
+/// sent to the picture's host.
+///
+/// At most `max` bytes (the caller passes [`MAX_IMAGE_BYTES`]) and `wait`. `Ok(None)` for a
+/// refused/non-public target, a bad redirect, non-2xx, a non-image Content-Type, an oversized or
+/// empty body; `Err("timed out")` on timeout and `Err` on network/engine failure.
+pub async fn fetch_image(
+    url: Url,
+    opts: mdm_engine::download::Options,
+    max: u64,
+    wait: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    use mdm_engine::download::hop_client;
+    use reqwest::header::{CONTENT_TYPE, LOCATION};
+    /// Pictures may follow fewer hops than pages: a thumbnail never needs a long chain.
+    const MAX_HOPS: usize = 4;
+    if !allowed(&url) {
+        return Ok(None);
+    }
+    let work = async {
+        let mut url = url;
+        let mut opts = opts;
+        // A picture request is independent of the page's form, session and expectations.
+        opts.post = None;
+        opts.browser_final = None;
+        opts.expected_type = None;
+        opts.expected_size = None;
+        opts.page = None;
+        opts.page_title = None;
+        opts.cookie_jar = None;
+        opts.mirrors.clear();
+        for hop in 0..=MAX_HOPS {
+            if !allowed(&url) {
+                return Ok(None);
+            }
+            let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+                return Ok(None);
+            };
+            let Some(ips) = public_addresses(host, port).await else {
+                return Ok(None);
+            };
+            opts.hosts = vec![(host.to_owned(), ips)];
+            opts.family.clear();
+            let client = hop_client(&opts, &url).map_err(|e| crate::errors::describe(&e))?;
+            let mut resp = client
+                .get(url.clone())
+                // Explicitly no headers: not even the page's User-Agent headers or Referer.
+                .headers(reqwest::header::HeaderMap::new())
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let status = resp.status();
+            if status.is_redirection() {
+                if hop == MAX_HOPS {
+                    return Err("too many redirects".to_owned());
+                }
+                let next = resp
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|l| url.join(l).ok());
+                let Some(next) = next else {
+                    return Ok(None);
+                };
+                // No headers to scope: every hop is the same cookieless request.
+                url = next;
+                continue;
+            }
+            if !status.is_success() {
+                return Ok(None);
+            }
+            let is_image = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(mime_essence)
+                .is_some_and(|mime| {
+                    mime.starts_with("image/") && mime != "image/svg+xml" && mime != "image/svg"
+                });
+            if !is_image {
+                return Ok(None);
+            }
+            let mut body = Vec::new();
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        // One byte over the cap discards the whole picture: never keep a partial.
+                        if body.len() as u64 + chunk.len() as u64 > max {
+                            return Ok(None);
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            if body.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(body));
+        }
+        Ok(None)
+    };
+    match tokio::time::timeout(wait, work).await {
+        Ok(result) => result,
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
+/// Decode fetched picture bytes into a small egui image for the preview card: bytes over
+/// [`MAX_IMAGE_BYTES`], SVG/XML and unknown formats are refused, decoder limits cap dimensions
+/// and allocation, and the result is shrunk to at most [`THUMB_PX`] on either side.
+pub fn decode_thumbnail(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("the picture is too large".to_owned());
+    }
+    if sniff_svg(bytes) {
+        // SVG is vector XML, not a raster the image crate decodes; refuse it before guessing.
+        return Err("SVG pictures are not supported".to_owned());
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|e| e.to_string())?;
+    // Shrink only: a tiny favicon stays its own size (thumbnail would scale it up).
+    let rgba = if image.width() > THUMB_PX || image.height() > THUMB_PX {
+        image.thumbnail(THUMB_PX, THUMB_PX).to_rgba8()
+    } else {
+        image.to_rgba8()
+    };
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
+}
+
+/// Whether picture bytes are SVG: an `<svg>`/SVG doctype start, or an XML declaration followed
+/// by `<svg>` within the first 2 KiB.
+fn sniff_svg(bytes: &[u8]) -> bool {
+    let mut b = bytes;
+    if let Some(rest) = b.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        b = rest;
+    }
+    while let Some((&c, rest)) = b.split_first() {
+        if c.is_ascii_whitespace() {
+            b = rest;
+        } else {
+            break;
+        }
+    }
+    if starts_with_ci(b, b"<svg") || starts_with_ci(b, b"<!doctype svg") {
+        return true;
+    }
+    if starts_with_ci(b, b"<?xml") {
+        let window = &b[..b.len().min(2048)];
+        return window
+            .windows(b"<svg".len())
+            .any(|w| starts_with_ci(w, b"<svg"));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -782,5 +1288,354 @@ mod tests {
         let first = u("https://example.com/0");
         assert_eq!(cache.get(&first, now), None);
         assert!(cache.get(&last.unwrap(), now).is_some());
+    }
+
+    #[test]
+    fn canonical_is_resolved_against_the_final_url() {
+        let base = u("https://example.com/news/today?ref=home");
+        let p = parse_at(
+            r#"<link rel="canonical" href="/article/42?utm=x#section">"#,
+            &base,
+        );
+        assert_eq!(
+            p.canonical.as_deref(),
+            Some("https://example.com/article/42?utm=x")
+        );
+        // A protocol-relative address takes the base's scheme.
+        let p = parse_at(
+            r#"<link rel="canonical" href="//cdn.example.org/a">"#,
+            &u("https://example.com/"),
+        );
+        assert_eq!(p.canonical.as_deref(), Some("https://cdn.example.org/a"));
+        // A plain relative path resolves against the base's path.
+        let p = parse_at(
+            r#"<link rel="canonical" href="article/42">"#,
+            &u("https://example.com/news/today"),
+        );
+        assert_eq!(
+            p.canonical.as_deref(),
+            Some("https://example.com/news/article/42")
+        );
+    }
+
+    #[test]
+    fn canonical_strips_credentials_and_fragment_and_rejects_bad_schemes() {
+        let base = u("https://example.com/");
+        let p = parse_at(
+            r#"<link rel="canonical" href="https://user:secret@example.com/a#frag">"#,
+            &base,
+        );
+        assert_eq!(p.canonical.as_deref(), Some("https://example.com/a"));
+        for bad in [
+            "javascript:alert(1)",
+            "data:text/html,<title>x</title>",
+            "mailto:a@example.com",
+            "https://example.com/a b",
+            "   ",
+        ] {
+            let page = format!(r#"<link rel="canonical" href="{bad}">"#);
+            assert_eq!(parse_at(&page, &base).canonical, None, "{bad}");
+        }
+        // Without a base only already-absolute http(s) addresses are accepted.
+        assert_eq!(
+            parse(r#"<link rel="canonical" href="/article/42">"#).canonical,
+            None
+        );
+        assert_eq!(
+            parse(r#"<link rel="canonical" href="https://example.com/a">"#)
+                .canonical
+                .as_deref(),
+            Some("https://example.com/a")
+        );
+        // A link with another rel is not the canonical one.
+        assert_eq!(
+            parse_at(
+                r#"<link rel="alternate" href="https://example.com/a">"#,
+                &base
+            )
+            .canonical,
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_href_entities_are_decoded() {
+        let p = parse_at(
+            r#"<link rel="canonical" href="/a?x=1&amp;y=2&#x2F;z">"#,
+            &u("https://example.com/"),
+        );
+        assert_eq!(
+            p.canonical.as_deref(),
+            Some("https://example.com/a?x=1&y=2/z")
+        );
+    }
+
+    #[test]
+    fn image_meta_follows_preference_and_resolves() {
+        let base = u("https://example.com/");
+        // Every key present: og:image wins, regardless of document order.
+        let page = r#"
+            <meta name="twitter:image" content="https://img.example.com/tw.png">
+            <meta property="og:image" content="https://img.example.com/og.png">
+            <meta property="og:image:url" content="https://img.example.com/og-url.png">
+            <meta property="og:image:secure_url" content="https://img.example.com/secure.png">
+            <meta name="twitter:image:src" content="https://img.example.com/tw-src.png">"#;
+        assert_eq!(
+            parse_at(page, &base).image.as_deref(),
+            Some("https://img.example.com/og.png")
+        );
+        // Each key is accepted on its own, in the stated preference order.
+        let keys = [
+            ("og:image", "https://cdn/og.png"),
+            ("og:image:url", "https://cdn/og-url.png"),
+            ("og:image:secure_url", "https://cdn/secure.png"),
+            ("twitter:image", "https://cdn/tw.png"),
+            ("twitter:image:src", "https://cdn/tw-src.png"),
+        ];
+        for (key, url) in keys {
+            let attr = if key.starts_with("og:") {
+                "property"
+            } else {
+                "name"
+            };
+            let page = format!(r#"<meta {attr}="{key}" content="{url}">"#);
+            assert_eq!(parse_at(&page, &base).image.as_deref(), Some(url), "{key}");
+        }
+        // A relative image resolves; a bad scheme is dropped.
+        let p = parse_at(r#"<meta property="og:image" content="/img/og.png">"#, &base);
+        assert_eq!(p.image.as_deref(), Some("https://example.com/img/og.png"));
+        let p = parse_at(
+            r#"<meta property="og:image" content="javascript:x">"#,
+            &base,
+        );
+        assert_eq!(p.image, None);
+    }
+
+    #[test]
+    fn favicon_prefers_icon_then_apple_touch() {
+        let base = u("https://example.com/");
+        // The icon group wins even when an apple-touch-icon appears earlier.
+        let page = r#"
+            <link rel="apple-touch-icon" href="/apple.png">
+            <link rel="icon" href="/icon.png">"#;
+        assert_eq!(
+            parse_at(page, &base).favicon.as_deref(),
+            Some("https://example.com/icon.png")
+        );
+        // "shortcut icon" carries the icon token.
+        let p = parse_at(r#"<link rel="shortcut icon" href="/short.ico">"#, &base);
+        assert_eq!(p.favicon.as_deref(), Some("https://example.com/short.ico"));
+        // Apple touch icons are the fallback, including the precomposed variant.
+        let p = parse_at(
+            r#"<link rel="apple-touch-icon-precomposed" href="/a.png">"#,
+            &base,
+        );
+        assert_eq!(p.favicon.as_deref(), Some("https://example.com/a.png"));
+        // An invalid icon falls through to the apple icon.
+        let p = parse_at(
+            r#"
+            <link rel="icon" href="javascript:x">
+            <link rel="apple-touch-icon" href="https://cdn/a.png">"#,
+            &base,
+        );
+        assert_eq!(p.favicon.as_deref(), Some("https://cdn/a.png"));
+        // An apple-touch-icon token is not the plain "icon" token.
+        assert!(!rel_has_token("apple-touch-icon", "icon"));
+        assert!(rel_has_token("shortcut icon", "icon"));
+    }
+
+    #[test]
+    fn mime_essence_is_lowercase_without_parameters() {
+        assert_eq!(
+            mime_essence("text/html; charset=utf-8").as_deref(),
+            Some("text/html")
+        );
+        assert_eq!(
+            mime_essence("Application/PDF").as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(mime_essence("image/png").as_deref(), Some("image/png"));
+        assert_eq!(
+            mime_essence("text/html ; charset=x").as_deref(),
+            Some("text/html")
+        );
+        for bad in [
+            "",
+            "   ",
+            "garbage",
+            "text",
+            "text/",
+            "/plain",
+            "text /html",
+            "a/b/c",
+        ] {
+            assert_eq!(mime_essence(bad), None, "{bad:?}");
+        }
+        assert!(is_html_mime("text/html; charset=utf-8"));
+        assert!(is_html_mime("Application/XHTML+XML"));
+        assert!(!is_html_mime("application/pdf"));
+        assert!(!is_html_mime("text/plain"));
+        assert!(!is_html_mime("image/png"));
+    }
+
+    #[test]
+    fn content_length_only_accepts_plain_u64() {
+        assert_eq!(parse_content_length("1234"), Some(1234));
+        assert_eq!(parse_content_length(" 42 "), Some(42));
+        assert_eq!(parse_content_length("0"), Some(0));
+        assert_eq!(parse_content_length("18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            "18446744073709551616",
+            "-5",
+            "abc",
+            "",
+            "12.5",
+            "12abc",
+            "1, 2",
+        ] {
+            assert_eq!(parse_content_length(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn content_disposition_name_is_decoded_cleaned_and_capped() {
+        assert_eq!(
+            header_file_name("attachment; filename=\"report.pdf\"").as_deref(),
+            Some("report.pdf")
+        );
+        // filename* (RFC 8187) wins and decodes UTF-8.
+        assert_eq!(
+            header_file_name(
+                "attachment; filename=\"old.pdf\"; filename*=UTF-8''na%C3%AFve%20file.pdf"
+            )
+            .as_deref(),
+            Some("naïve file.pdf")
+        );
+        // A path in the header is reduced to its last component.
+        let name = header_file_name("attachment; filename=\"../../etc/secret.txt\"").unwrap();
+        assert_eq!(name, "secret.txt");
+        assert!(!name.contains('/') && !name.contains(".."));
+        // In a quoted value a single backslash escapes the next character (RFC 6266): a
+        // Windows path arrives with its separators escaped, and is reduced to its last part.
+        let name = header_file_name(r#"attachment; filename="C:\\Users\\a\\report.docx""#).unwrap();
+        assert_eq!(name, "report.docx");
+        let name = header_file_name(r#"attachment; filename="C:\Users\a\report.docx""#).unwrap();
+        assert_eq!(name, "C_Usersareport.docx");
+        // A long name is capped around 160 characters.
+        let long = format!("attachment; filename=\"{}.pdf\"", "a".repeat(400));
+        let name = header_file_name(&long).unwrap();
+        assert!(name.chars().count() <= FILE_NAME_CHARS);
+        // Empty or dot-only names yield nothing rather than a fabricated name.
+        assert_eq!(header_file_name("attachment; filename=\"\""), None);
+        assert_eq!(header_file_name("attachment; filename=\"...\""), None);
+        assert_eq!(header_file_name("attachment"), None);
+    }
+
+    #[test]
+    fn is_empty_covers_every_field() {
+        assert!(Preview::default().is_empty());
+        let one: Vec<Preview> = vec![
+            Preview {
+                title: Some("t".into()),
+                ..Default::default()
+            },
+            Preview {
+                description: Some("d".into()),
+                ..Default::default()
+            },
+            Preview {
+                site: Some("s".into()),
+                ..Default::default()
+            },
+            Preview {
+                canonical: Some("https://e.com/".into()),
+                ..Default::default()
+            },
+            Preview {
+                image: Some("https://e.com/i.png".into()),
+                ..Default::default()
+            },
+            Preview {
+                favicon: Some("https://e.com/f.ico".into()),
+                ..Default::default()
+            },
+            Preview {
+                content_type: Some("text/html".into()),
+                ..Default::default()
+            },
+            Preview {
+                content_length: Some(10),
+                ..Default::default()
+            },
+            Preview {
+                file_name: Some("a.pdf".into()),
+                ..Default::default()
+            },
+        ];
+        for p in &one {
+            assert!(!p.is_empty(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn html_prefix_sniffing() {
+        for html in [
+            b"<!DOCTYPE html><html>".as_slice(),
+            b"<!doctype html>".as_slice(),
+            b"\xEF\xBB\xBF  <HTML lang=\"en\">".as_slice(),
+            b"\n\t<head>".as_slice(),
+            b"<title>x</title>".as_slice(),
+            b"<meta charset=\"utf-8\">".as_slice(),
+        ] {
+            assert!(sniff_html(html), "{html:?}");
+        }
+        for file in [
+            b"%PDF-1.7".as_slice(),
+            b"\x89PNG\r\n\x1a\n".as_slice(),
+            b"{\"ok\":true}".as_slice(),
+            b"".as_slice(),
+            b"   ".as_slice(),
+            b"GIF89a".as_slice(),
+        ] {
+            assert!(!sniff_html(file), "{file:?}");
+        }
+    }
+
+    // A known-good 1x1 RGBA PNG (signature, IHDR, one IDAT, IEND).
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    // A PNG whose IHDR claims 100000x100000 (correct chunk CRC, no image data): the decoder
+    // limits must refuse it rather than allocate for it.
+    const PNG_HUGE: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x01, 0x86, 0xa0, 0x00, 0x01, 0x86, 0xa0, 0x08, 0x06, 0x00, 0x00, 0x00, 0xa8,
+        0x52, 0x0b, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn thumbnail_decodes_a_tiny_png() {
+        let image = decode_thumbnail(PNG_1X1).expect("the embedded PNG decodes");
+        assert_eq!(image.size, [1, 1]);
+        assert_eq!(image.pixels.len(), 1);
+    }
+
+    #[test]
+    fn thumbnail_rejects_garbage_svg_and_oversize() {
+        assert!(decode_thumbnail(b"not an image at all").is_err());
+        assert!(decode_thumbnail(b"").is_err());
+        assert!(decode_thumbnail(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_err());
+        assert!(decode_thumbnail(b"<?xml version=\"1.0\"?><svg></svg>").is_err());
+        assert!(sniff_svg(b"\xEF\xBB\xBF<svg xmlns=x></svg>"));
+        // The dimension limits reject the huge IHDR (an error either way; never a huge image).
+        assert!(decode_thumbnail(PNG_HUGE).is_err());
+        // The byte cap is checked before decoding.
+        let big = vec![0u8; MAX_IMAGE_BYTES as usize + 1];
+        assert!(decode_thumbnail(&big).is_err());
     }
 }

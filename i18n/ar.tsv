@@ -5627,6 +5627,10 @@
 #. title of the message when an unfinished download can't be previewed
 	Preview	معاينة
 #. text in a dialog box
+#. the phone's Add a link sheet: the web page's preview failed to load (a server/network error other than a login refusal); a Retry button follows
+#, machine
+	Preview couldn't be loaded	تعذّر تحميل المعاينة
+#. text in a dialog box
 #. tooltip of the greyed Preview button in Download File Info
 	Preview isn't available yet	المعاينة غير متوفرة بعد
 #. text in settingsnames.rs

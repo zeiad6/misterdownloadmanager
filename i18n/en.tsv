@@ -4616,6 +4616,7 @@
 	Open in another app	Open in another app
 #. text in a dialog box; text in the Link grabber window; text in a download's progress window
 #. the phone's Add a link sheet: the globe beside the address box, which opens the address in MDM's browser
+#. the phone preview card's button that opens the address in MDM's internal browser
 #. Link grabber, a link's status: the remedy from the failure's sentence, for a site link that is a web page, not the file (and a server that sent a web page instead of it). The sentence is the cell's hover tip
 #. Link grabber, a link's status: the remedy from the failure's sentence, for a server that sent a web page instead of the file. The sentence is the cell's hover tip
 #. button in a download's progress window when the site sent a web page (a waiting page, a captcha) instead of the file: opens the download's link in the web browser
@@ -4948,6 +4949,9 @@
 #. button in a dialog box; text in a dialog box
 #. title of the message when an unfinished download can't be previewed
 	Preview	Preview
+#. text in a dialog box
+#. the phone's Add a link sheet: the web page's preview failed to load (a server/network error other than a login refusal); a Retry button follows
+	Preview couldn't be loaded	Preview couldn't be loaded
 #. text in a dialog box
 #. tooltip of the greyed Preview button in Download File Info
 	Preview isn't available yet	Preview isn't available yet
@@ -6004,6 +6008,7 @@
 #. button in a dialog box
 	Start Download	Start Download
 #. text in a dialog box
+#. the phone preview card's button that starts downloading the file the preview describes
 #. the phone's Add a link sheet: its go button
 	Start download	Start download
 #. text in the Scheduler window; checkbox in the Scheduler window

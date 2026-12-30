@@ -1106,9 +1106,113 @@ fn links_channel(channel: Option<LinkChannel>) {
 /// it goes to the app as the desktop's command line gives one (Download File Info opens for it).
 /// Before the app runs, they wait for it.
 pub fn links_given(text: &str) {
-    for url in links_in(text) {
-        hand_link(url);
+    share_given(text, None, None, None);
+}
+
+/// Text another app shared to MDM (`MainActivity`'s ACTION_SEND), with the metadata the sharing
+/// app supplied with it (`subject` = EXTRA_SUBJECT, `title` = EXTRA_TITLE, `mime` = the intent's
+/// type): each link in `text` goes to the app as [`links_given`] gives one, carrying that
+/// metadata on its command for the Download File Info dialog to fall back on. Nothing is
+/// fabricated — what is absent, blank or implausible stays unset — and nothing starts on its
+/// own: the dialog still asks, as for every handed-over link.
+pub fn share_given(text: &str, subject: Option<&str>, title: Option<&str>, mime: Option<&str>) {
+    for cmd in shared_commands(text, subject, title, mime) {
+        hand(cmd);
     }
+}
+
+/// The commands a share makes: one per link in `text`, unchanged, each with the share's
+/// sanitized `shared_title` (subject preferred, else title) and validated `shared_mime`.
+fn shared_commands(
+    text: &str,
+    subject: Option<&str>,
+    title: Option<&str>,
+    mime: Option<&str>,
+) -> Vec<mdm_ipc::Command> {
+    let shared_title = subject
+        .and_then(clean_shared_title)
+        .or_else(|| title.and_then(clean_shared_title));
+    let shared_mime = mime.and_then(clean_shared_mime);
+    links_in(text)
+        .into_iter()
+        .map(|url| mdm_ipc::Command {
+            url: Some(url),
+            shared_title: shared_title.clone(),
+            shared_mime: shared_mime.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// How long a shared title may be, in characters (Kotlin's `ShareMeta` caps at the same).
+const SHARED_TITLE_MAX: usize = 200;
+/// How long a shared MIME type may be; longer is not a plausible `type/subtype`.
+const SHARED_MIME_MAX: usize = 100;
+
+/// `value` as a title the dialog may show: control characters and Unicode bidi controls
+/// (U+061C, U+200E, U+200F, U+202A..U+202E, U+2066..U+2069 — they can reorder how the text
+/// around them reads) removed, runs of whitespace collapsed to one space, trimmed, and
+/// capped at [`SHARED_TITLE_MAX`] characters. Blank (or only such characters) is `None`.
+/// The sharing app's text is never trusted as-is: this runs again on anything Kotlin cleaned.
+fn clean_shared_title(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in value.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    let out: String = out
+        .trim()
+        .chars()
+        .take(SHARED_TITLE_MAX)
+        .collect::<String>()
+        .trim_end()
+        .to_owned();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Whether `ch` is a Unicode bidi control character (see [`clean_shared_title`]).
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// `value` as a MIME type: itself, in lower case, when it is a plausible `type/subtype`
+/// token pair of at most [`SHARED_MIME_MAX`] characters, else `None`. Never a default, and
+/// never the browser's `mime` (the expected download type): this is only what was reported.
+fn clean_shared_mime(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > SHARED_MIME_MAX {
+        return None;
+    }
+    let mut parts = value.splitn(2, '/');
+    let (kind, sub) = (parts.next()?, parts.next()?);
+    let token = |s: &str| {
+        !s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                    )
+            })
+    };
+    if !token(kind) || !token(sub) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
 }
 
 /// A file another app handed MDM (`MainActivity`: a `.torrent` opened or shared), copied into
@@ -2344,6 +2448,93 @@ mod tests {
             links_in("HTTPS://Example.com/x https://Example.com/x"),
             ["HTTPS://Example.com/x", "https://Example.com/x"]
         );
+    }
+
+    /// A share's metadata: subject preferred over title, sanitized here again (whatever
+    /// Kotlin already cleaned), a validated MIME type, carried on each link's command —
+    /// and nothing when the sharing app supplied nothing.
+    #[test]
+    fn a_shares_metadata_travels_with_its_links() {
+        let text = "Look: https://example.com/a.zip and magnet:?xt=urn:btih:abc";
+        let urls = links_in(text);
+
+        // The subject wins; both links keep their addresses and the browser's expected
+        // type (`mime`) stays unset.
+        let cmds = shared_commands(
+            text,
+            Some("  A   page  "),
+            Some("Other"),
+            Some("Application/PDF"),
+        );
+        assert_eq!(cmds.len(), urls.len());
+        for (cmd, url) in cmds.iter().zip(&urls) {
+            assert_eq!(cmd.url.as_deref(), Some(url.as_str()));
+            assert_eq!(cmd.shared_title.as_deref(), Some("A page"));
+            assert_eq!(cmd.shared_mime.as_deref(), Some("application/pdf"));
+            assert_eq!(cmd.mime, None);
+        }
+
+        // A blank (or only bidi controls) subject falls back to the title; no title at
+        // all stays unset, never invented.
+        let by_title = shared_commands(text, Some(" \u{202e}\u{200f} "), Some("Title"), None);
+        assert!(
+            by_title
+                .iter()
+                .all(|c| c.shared_title.as_deref() == Some("Title"))
+        );
+        assert!(by_title.iter().all(|c| c.shared_mime.is_none()));
+        let bare = shared_commands(text, None, None, None);
+        assert!(
+            bare.iter()
+                .all(|c| c.shared_title.is_none() && c.shared_mime.is_none())
+        );
+        assert_eq!(
+            bare.iter()
+                .filter_map(|c| c.url.clone())
+                .collect::<Vec<_>>(),
+            urls,
+            "with no metadata, the commands are links_given's"
+        );
+
+        // Bidi controls and other control characters are stripped, whitespace collapsed.
+        assert_eq!(
+            clean_shared_title("Safe\u{202e} title\u{200f}\u{7}  here\u{2066} now\u{2069}"),
+            Some("Safe title here now".into())
+        );
+        assert_eq!(clean_shared_title(" \t\n"), None);
+        assert_eq!(clean_shared_title("\u{0}\u{202a}x"), Some("x".into()));
+
+        // The cap is 200 characters, whole (scripts and emoji included).
+        let long = format!("{}b", "a".repeat(SHARED_TITLE_MAX));
+        assert_eq!(
+            clean_shared_title(&long).unwrap().chars().count(),
+            SHARED_TITLE_MAX
+        );
+        let emoji = clean_shared_title(&"😀".repeat(SHARED_TITLE_MAX + 50)).unwrap();
+        assert_eq!(emoji.chars().count(), SHARED_TITLE_MAX);
+
+        // A MIME type: a plausible type/subtype, lowercased; anything else is refused.
+        assert_eq!(clean_shared_mime("TEXT/Plain"), Some("text/plain".into()));
+        assert_eq!(
+            clean_shared_mime("application/vnd.example+zip"),
+            Some("application/vnd.example+zip".into())
+        );
+        for bad in [
+            "",
+            "  ",
+            "text",
+            "text/",
+            "/plain",
+            "text/plain/extra",
+            "text/plain;charset=utf-8",
+            "*/*",
+            "text/pl@in",
+            "text /plain",
+        ] {
+            assert_eq!(clean_shared_mime(bad), None, "refused: {bad:?}");
+        }
+        let too_long = format!("{}/{}", "a".repeat(60), "b".repeat(60));
+        assert_eq!(clean_shared_mime(&too_long), None);
     }
 
     /// The soft keyboard's text, frame to frame: typed on, corrected, replaced.

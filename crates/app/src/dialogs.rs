@@ -2164,6 +2164,104 @@ type PreviewAnswer = Result<Option<crate::phonepreview::Preview>, String>;
 /// Where a preview read in the background puts its answer.
 type PreviewSlot = Arc<Mutex<Option<PreviewAnswer>>>;
 
+/// A preview picture (its banner image or favicon) fetched, decoded and turned into a texture:
+/// the decoded image on success, `None` when the address names no usable picture, or why it
+/// failed.
+type PreviewImageAnswer = Result<Option<egui::ColorImage>, String>;
+
+/// Where a preview picture's background task puts its decoded answer.
+type PreviewImageSlot = Arc<Mutex<Option<PreviewImageAnswer>>>;
+
+/// One of a Ready preview's two pictures: the page's banner image and its favicon. A picture is
+/// fetched only when the preview names its URL; nothing is reserved while it loads or after it
+/// fails.
+enum PreviewPic {
+    /// No URL, or its fetch has not started yet.
+    None,
+    /// Being fetched and decoded off the UI thread; `task` is aborted when replaced or dropped.
+    Loading {
+        slot: PreviewImageSlot,
+        task: tokio::task::JoinHandle<()>,
+    },
+    /// Decoded and uploaded as a texture, ready to paint.
+    Ready(egui::TextureHandle),
+    /// The picture was refused, undecodable or its fetch failed: shown as nothing at all.
+    Failed,
+}
+
+impl PreviewPic {
+    /// Fetch `url` with the download's network options (never its page headers, cookies or form),
+    /// decode the bytes on a blocking thread, and leave the result in the returned slot. The UI
+    /// thread polls the slot ([`PreviewPic::poll`]) and makes the texture.
+    fn start(
+        url: &str,
+        opts: mdm_engine::Options,
+        rt: &tokio::runtime::Handle,
+        ctx: &egui::Context,
+    ) -> Self {
+        let Ok(url) = Url::parse(url) else {
+            return PreviewPic::Failed;
+        };
+        let slot: PreviewImageSlot = Arc::new(Mutex::new(None));
+        let land = slot.clone();
+        let repaint = ctx.clone();
+        let task = rt.spawn(async move {
+            let fetched = crate::phonepreview::fetch_image(
+                url,
+                opts,
+                crate::phonepreview::MAX_IMAGE_BYTES,
+                crate::phonepreview::IMAGE_TIMEOUT,
+            )
+            .await;
+            let answer: PreviewImageAnswer = match fetched {
+                Ok(Some(bytes)) => {
+                    match tokio::task::spawn_blocking(move || {
+                        crate::phonepreview::decode_thumbnail(&bytes)
+                    })
+                    .await
+                    {
+                        Ok(decoded) => decoded.map(Some),
+                        Err(join) => Err(join.to_string()),
+                    }
+                }
+                Ok(None) => Ok(None),
+                Err(reason) => Err(reason),
+            };
+            *land.lock().unwrap() = Some(answer);
+            repaint.request_repaint();
+        });
+        PreviewPic::Loading { slot, task }
+    }
+
+    /// Pick up a finished fetch on the UI thread, turning the decoded image into a texture; a
+    /// missing, refused or failed picture becomes [`PreviewPic::Failed`].
+    fn poll(&mut self, ctx: &egui::Context, texture_name: &'static str) {
+        let slot = match self {
+            PreviewPic::Loading { slot, .. } => slot.clone(),
+            _ => return,
+        };
+        let Some(answer) = slot.lock().unwrap().take() else {
+            return;
+        };
+        *self = match answer {
+            Ok(Some(image)) => PreviewPic::Ready(ctx.load_texture(
+                texture_name,
+                image,
+                egui::TextureOptions::LINEAR,
+            )),
+            _ => PreviewPic::Failed,
+        };
+    }
+}
+
+impl Drop for PreviewPic {
+    fn drop(&mut self) {
+        if let PreviewPic::Loading { task, .. } = self {
+            task.abort();
+        }
+    }
+}
+
 /// What a phone's Add a link sheet knows of the web page its address is: the page's own
 /// title, description and site name (`crate::phonepreview`), read in the background once the
 /// look-up says the address is a page (`ProbeInfo::web_page`). Nothing is made up: a page that
@@ -2177,13 +2275,18 @@ enum PagePreview {
         slot: PreviewSlot,
         task: tokio::task::JoinHandle<()>,
     },
-    /// What the page said about itself.
+    /// What the page said about itself, with its banner image and favicon as they arrive.
     Ready {
         url: Url,
-        preview: crate::phonepreview::Preview,
+        preview: Box<crate::phonepreview::Preview>,
+        image: PreviewPic,
+        favicon: PreviewPic,
     },
     /// The page couldn't be read, or said nothing about itself.
     Unavailable { url: Url },
+    /// The read failed for a reason the engine gave (an HTTP status, a timeout, a network
+    /// error); the card shows only a controlled detail from `reason`.
+    Error { url: Url, reason: String },
 }
 
 impl PagePreview {
@@ -2193,7 +2296,8 @@ impl PagePreview {
             PagePreview::None => None,
             PagePreview::Loading { url, .. }
             | PagePreview::Ready { url, .. }
-            | PagePreview::Unavailable { url } => Some(url),
+            | PagePreview::Unavailable { url }
+            | PagePreview::Error { url, .. } => Some(url),
         }
     }
 
@@ -2209,6 +2313,120 @@ impl Drop for PagePreview {
             task.abort();
         }
     }
+}
+
+/// Whether a Content-Type essence names HTML (`text/html` or `application/xhtml+xml`). The
+/// preview engine already reduces the header to a lowercase essence; parameters are tolerated
+/// anyway.
+fn preview_type_is_html(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim();
+    essence.eq_ignore_ascii_case("text/html")
+        || essence.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+/// Whether a preview answer describes a file to save rather than a web page: a declared
+/// non-HTML Content-Type, or a file name the answer's Content-Disposition gave. A page's own
+/// Content-Length alone never makes it a file.
+fn preview_is_file_like(preview: &crate::phonepreview::Preview) -> bool {
+    let non_html = preview
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| !preview_type_is_html(ct));
+    non_html || preview.file_name.is_some()
+}
+
+/// The card's meta line `host · kind · mime`: the address's host, what the link is, and the
+/// answer's Content-Type essence when it stated one. The kind is a web page for an HTML answer,
+/// or for an answer that states neither a type nor a file name; otherwise the kind its file
+/// name/extension and address say. `None` only when the address has no host.
+fn preview_meta_line(url: &Url, preview: &crate::phonepreview::Preview) -> Option<String> {
+    let host = url.host_str().filter(|h| !h.is_empty())?;
+    let web_page = preview
+        .content_type
+        .as_deref()
+        .is_some_and(preview_type_is_html)
+        || (preview.content_type.is_none() && preview.file_name.is_none());
+    let kind = if web_page {
+        crate::phonelink::Kind::WebPage.label()
+    } else {
+        crate::phonelink::Kind::of(url, preview.file_name.as_deref(), false).label()
+    };
+    let mut line = format!("{host} · {kind}");
+    if let Some(mime) = preview
+        .content_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|mime| !mime.is_empty())
+    {
+        line.push_str(" · ");
+        line.push_str(mime);
+    }
+    Some(line)
+}
+
+/// The muted file line `name · size` for a file-like answer: the header file name and the
+/// answer's Content-Length, each only when the answer stated it. The caller shows it only for a
+/// file-like answer, so an HTML page's length is never presented as a download size.
+fn preview_file_line(preview: &crate::phonepreview::Preview) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(name) = preview
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        parts.push(name.to_owned());
+    }
+    if let Some(bytes) = preview.content_length {
+        parts.push(model::size(bytes));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The card's title: the page's own title when it states a non-blank one, else the title the
+/// share/launch context carried (also non-blank). Nothing is invented and the page's value
+/// always wins.
+fn preview_title<'a>(page: Option<&'a str>, shared: Option<&'a str>) -> Option<&'a str> {
+    if let Some(title) = page.map(str::trim).filter(|title| !title.is_empty()) {
+        return Some(title);
+    }
+    shared.map(str::trim).filter(|title| !title.is_empty())
+}
+
+/// The one controlled detail an error card may show: only an engine reason of `HTTP <digits>`
+/// becomes ` (HTTP 404)`. Any other raw failure text (network messages, timeouts) stays hidden.
+fn preview_http_detail(reason: &str) -> Option<String> {
+    let code = reason.strip_prefix("HTTP ")?;
+    (!code.is_empty() && code.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!(" (HTTP {code})"))
+}
+
+/// Paint `texture` into `tile` covering it (centre-cropped) with rounded corners, the same crop
+/// the video card's thumbnail uses, so a banner of any aspect fills its box.
+fn preview_paint_cover(ui: &mut Ui, texture: &egui::TextureHandle, tile: egui::Rect, radius: f32) {
+    let [iw, ih] = texture.size().map(|v| v.max(1) as f32);
+    let (a, b) = (iw / ih, tile.width() / tile.height());
+    let uv = if a > b {
+        let k = b / a;
+        egui::Rect::from_min_max(
+            egui::pos2((1.0 - k) / 2.0, 0.0),
+            egui::pos2((1.0 + k) / 2.0, 1.0),
+        )
+    } else {
+        let k = a / b;
+        egui::Rect::from_min_max(
+            egui::pos2(0.0, (1.0 - k) / 2.0),
+            egui::pos2(1.0, (1.0 + k) / 2.0),
+        )
+    };
+    egui::Image::new(egui::load::SizedTexture::from_handle(texture))
+        .uv(uv)
+        .corner_radius(radius)
+        .paint_at(ui, tile);
 }
 
 pub enum Start {
@@ -2425,7 +2643,12 @@ impl FileInfo {
         let url = self.url.clone();
         // A page read a moment ago isn't asked again; Reload forgets it.
         if let Some(preview) = crate::phonepreview::cached(&url) {
-            self.preview = PagePreview::Ready { url, preview };
+            self.preview = PagePreview::Ready {
+                url,
+                preview: Box::new(preview),
+                image: PreviewPic::None,
+                favicon: PreviewPic::None,
+            };
             return;
         }
         let slot: PreviewSlot = Arc::new(Mutex::new(None));
@@ -2471,13 +2694,61 @@ impl FileInfo {
                     crate::phonepreview::remember(&self.url, &preview);
                     PagePreview::Ready {
                         url: self.url.clone(),
-                        preview,
+                        preview: Box::new(preview),
+                        image: PreviewPic::None,
+                        favicon: PreviewPic::None,
                     }
                 }
-                _ => PagePreview::Unavailable {
+                Ok(None) => PagePreview::Unavailable {
                     url: self.url.clone(),
                 },
+                Err(reason) => PagePreview::Error {
+                    url: self.url.clone(),
+                    reason,
+                },
             };
+        }
+        // A ready preview's pictures are fetched/decoded on their own tasks; poll the slots
+        // for answers and start the fetches whose URL the preview states and haven't begun.
+        self.sync_preview_pics(ctx);
+    }
+
+    /// Keep a Ready preview's two pictures in step: pick up finished fetches into textures on
+    /// the UI thread, and start each fetch the preview names but its [`PreviewPic::None`] state
+    /// hasn't started. The borrow of `self.preview` that reads the URLs ends before the runtime
+    /// handle and network options are borrowed to spawn.
+    fn sync_preview_pics(&mut self, ctx: &egui::Context) {
+        if let PagePreview::Ready { image, favicon, .. } = &mut self.preview {
+            image.poll(ctx, "phone-preview-image");
+            favicon.poll(ctx, "phone-preview-favicon");
+        }
+        let (image_url, favicon_url) = match &self.preview {
+            PagePreview::Ready {
+                preview,
+                image,
+                favicon,
+                ..
+            } => (
+                matches!(image, PreviewPic::None)
+                    .then(|| preview.image.clone())
+                    .flatten(),
+                matches!(favicon, PreviewPic::None)
+                    .then(|| preview.favicon.clone())
+                    .flatten(),
+            ),
+            _ => return,
+        };
+        if let Some(url) = image_url {
+            let pic = PreviewPic::start(&url, self.request.opts.clone(), &self.rt, ctx);
+            if let PagePreview::Ready { image, .. } = &mut self.preview {
+                *image = pic;
+            }
+        }
+        if let Some(url) = favicon_url {
+            let pic = PreviewPic::start(&url, self.request.opts.clone(), &self.rt, ctx);
+            if let PagePreview::Ready { favicon, .. } = &mut self.preview {
+                *favicon = pic;
+            }
         }
     }
 
@@ -3781,6 +4052,9 @@ impl FileInfo {
                 }
                 y += row_h;
 
+                // The card's own Download icon asks for Start now, exactly as the bottom Start
+                // button does; the outcome below honours it only when Start is ready.
+                let mut card_start = false;
                 // The web page's own preview: its site, title and description as the page
                 // states them, read in the background; loading, or why it isn't there, with a
                 // retry. Nothing is made up when the page says nothing.
@@ -3790,6 +4064,7 @@ impl FileInfo {
                     let mut copy_link = false;
                     let mut share_link = false;
                     let mut reload = false;
+                    let mut open_browser = false;
                     match &self.preview {
                         PagePreview::Loading { url, .. } if *url == self.url => {
                             let g = kit::layout(
@@ -3812,110 +4087,280 @@ impl FileInfo {
                             );
                             y += h + 8.0;
                         }
-                        PagePreview::Ready { url, preview } if *url == self.url => {
-                            let mut lines = Vec::new();
-                            if let Some(s) = preview.site.as_deref() {
-                                lines.push(kit::layout(
-                                    ui,
-                                    &crate::i18n::isolate(s),
-                                    Type::LabelMedium.font(),
-                                    t.on_surface_variant,
-                                    inner,
-                                    1,
-                                ));
-                            }
-                            // The page's domain and what it is (a web page; previews are only
-                            // read for pages), as the sheet's own words.
-                            let host = url.host_str().unwrap_or_default();
-                            if !host.is_empty() {
-                                let line = format!(
-                                    "{} · {}",
-                                    host,
-                                    crate::phonelink::Kind::WebPage.label()
-                                );
-                                lines.push(kit::layout(
-                                    ui,
-                                    &crate::i18n::isolate(&line),
-                                    Type::LabelMedium.font(),
-                                    t.on_surface_variant,
-                                    inner,
-                                    1,
-                                ));
-                            }
-                            if let Some(s) = preview.title.as_deref() {
-                                lines.push(kit::layout(
-                                    ui,
-                                    &crate::i18n::isolate(s),
-                                    Type::BodyLarge.font(),
-                                    t.on_surface,
-                                    inner,
-                                    2,
-                                ));
-                            }
-                            if let Some(s) = preview.description.as_deref() {
-                                lines.push(kit::layout(
-                                    ui,
-                                    &crate::i18n::isolate(s),
-                                    Type::BodyMedium.font(),
-                                    t.on_surface_variant,
-                                    inner,
-                                    3,
-                                ));
-                            }
-                            if !lines.is_empty() {
-                                let gap = 4.0;
-                                let inner_h: f32 = lines.iter().map(|g| g.size().y).sum::<f32>()
-                                    + gap * (lines.len().saturating_sub(1) as f32);
-                                // A row under the words: copy the link, share it, read the page
-                                // again (forgetting what was read before).
-                                let row_h = 48.0;
-                                let h = 12.0 + inner_h + 4.0 + row_h + 4.0;
-                                let card = winui::rect(at(pad, y, w, h));
-                                ui.painter().rect_filled(card, 12.0, t.container);
-                                let mut ly = y + 12.0;
-                                for g in &lines {
-                                    let gh = g.size().y;
-                                    kit::draw_from_start(
+                        PagePreview::Ready {
+                            url,
+                            preview,
+                            image,
+                            favicon,
+                        } if *url == self.url => {
+                            // The card's Download icon is the bottom Start's shortcut for a
+                            // file answer: shown for files, enabled only when Start is allowed.
+                            let file_like = preview_is_file_like(preview);
+                            let download_ok = file_like
+                                && self.phone_url_edited_at.is_none()
+                                && !self.url_bad
+                                && self.start_blocked(ui.ctx()).is_none();
+                            let browser_ok = phone_browser_url(self.url.as_str()).is_some();
+                            // The share/launch title is only the fallback for a page that
+                            // states no title of its own (never an override, never invented).
+                            let shared_title = self
+                                .context
+                                .shared_title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let title =
+                                preview_title(preview.title.as_deref(), shared_title.as_deref());
+
+                            let pad_in = 12.0_f32;
+                            let image_tex = match image {
+                                PreviewPic::Ready(texture) => Some(texture),
+                                _ => None,
+                            };
+                            let fav_tex = match favicon {
+                                PreviewPic::Ready(texture) => Some(texture),
+                                _ => None,
+                            };
+                            // The favicon only indents the site/host header it sits beside.
+                            let fav_size = 18.0_f32;
+                            let fav_slot = if fav_tex.is_some() {
+                                fav_size + 8.0
+                            } else {
+                                0.0
+                            };
+                            let head_w = inner - fav_slot;
+
+                            // Every line is measured before the card is sized. Page strings are
+                            // isolated so their own direction can't reorder the sheet's words.
+                            // Each entry is (galley, start inset); the header pair clears the
+                            // favicon column, the rest use the card's normal inset.
+                            let mut lines: Vec<(std::sync::Arc<egui::Galley>, f32)> = Vec::new();
+                            if let Some(site) = preview.site.as_deref() {
+                                lines.push((
+                                    kit::layout(
                                         ui,
-                                        g.clone(),
-                                        kit::start_x(card, 12.0),
-                                        ly,
-                                    );
-                                    ly += gh + gap;
-                                }
-                                let by = y + 12.0 + inner_h + 4.0 + row_h / 2.0;
-                                let copy = kit::icon_button(
-                                    ui,
-                                    egui::pos2(kit::start_x(card, 36.0), by),
-                                    egui::Id::unique((own("file-info-preview-copy"), "phone")),
-                                    Ico::Copy,
-                                    // i18n: the phone's Add a link sheet: the preview card's button that copies the address
-                                    crate::i18n::t("Copy link"),
-                                    t.on_surface_variant,
-                                );
-                                copy_link = copy.clicked();
-                                let share = kit::icon_button(
-                                    ui,
-                                    egui::pos2(kit::start_x(card, 84.0), by),
-                                    egui::Id::unique((own("file-info-preview-share"), "phone")),
-                                    Ico::Share,
-                                    // i18n: the phone's Add a link sheet: the preview card's button that shares the address
-                                    crate::i18n::t("Share link"),
-                                    t.on_surface_variant,
-                                );
-                                share_link = share.clicked();
-                                let again = kit::icon_button(
-                                    ui,
-                                    egui::pos2(kit::start_x(card, 132.0), by),
-                                    egui::Id::unique((own("file-info-preview-reload"), "phone")),
-                                    Ico::Retry,
-                                    // i18n: the phone's Add a link sheet: the preview card's button that reads the page again
-                                    crate::i18n::t("Reload"),
-                                    t.on_surface_variant,
-                                );
-                                reload = again.clicked();
-                                y += h + 8.0;
+                                        &crate::i18n::isolate(site),
+                                        Type::LabelMedium.font(),
+                                        t.on_surface_variant,
+                                        head_w,
+                                        1,
+                                    ),
+                                    pad_in + fav_slot,
+                                ));
                             }
+                            if let Some(meta) = preview_meta_line(url, preview) {
+                                lines.push((
+                                    kit::layout(
+                                        ui,
+                                        &crate::i18n::isolate(&meta),
+                                        Type::LabelMedium.font(),
+                                        t.on_surface_variant,
+                                        head_w,
+                                        1,
+                                    ),
+                                    pad_in + fav_slot,
+                                ));
+                            }
+                            if let Some(canonical) = preview
+                                .canonical
+                                .as_deref()
+                                .filter(|canonical| *canonical != url.as_str())
+                            {
+                                lines.push((
+                                    kit::layout(
+                                        ui,
+                                        &crate::i18n::isolate(canonical),
+                                        Type::LabelMedium.font(),
+                                        t.on_surface_variant,
+                                        inner,
+                                        1,
+                                    ),
+                                    pad_in,
+                                ));
+                            }
+                            if file_like && let Some(file_line) = preview_file_line(preview) {
+                                lines.push((
+                                    kit::layout(
+                                        ui,
+                                        &crate::i18n::isolate(&file_line),
+                                        Type::LabelMedium.font(),
+                                        t.on_surface_variant,
+                                        inner,
+                                        1,
+                                    ),
+                                    pad_in,
+                                ));
+                            }
+                            if let Some(title) = title {
+                                lines.push((
+                                    kit::layout(
+                                        ui,
+                                        &crate::i18n::isolate(title),
+                                        Type::BodyLarge.font(),
+                                        t.on_surface,
+                                        inner,
+                                        2,
+                                    ),
+                                    pad_in,
+                                ));
+                            }
+                            if let Some(description) = preview.description.as_deref() {
+                                lines.push((
+                                    kit::layout(
+                                        ui,
+                                        &crate::i18n::isolate(description),
+                                        Type::BodyMedium.font(),
+                                        t.on_surface_variant,
+                                        inner,
+                                        3,
+                                    ),
+                                    pad_in,
+                                ));
+                            }
+
+                            let line_gap = 4.0_f32;
+                            let words_h: f32 = lines.iter().map(|(g, _)| g.size().y).sum::<f32>()
+                                + line_gap * lines.len().saturating_sub(1) as f32;
+                            // The banner only takes room once its texture is ready: loading
+                            // and failure reserve no empty box.
+                            let banner_h = if image_tex.is_some() { 140.0 } else { 0.0 };
+                            let banner_gap = if image_tex.is_some() { 10.0 } else { 0.0 };
+                            let action_h = 48.0_f32;
+                            let h = pad_in + banner_h + banner_gap + words_h + 4.0 + action_h + 4.0;
+                            let card = winui::rect(at(pad, y, w, h));
+                            ui.painter().rect_filled(card, 12.0, t.container);
+
+                            if let Some(texture) = image_tex {
+                                let tile = kit::from_start(
+                                    kit::start_x(card, pad_in),
+                                    card.min.y + pad_in,
+                                    inner,
+                                    banner_h,
+                                );
+                                preview_paint_cover(ui, texture, tile, 10.0);
+                            }
+
+                            let words_top = card.min.y + pad_in + banner_h + banner_gap;
+                            // The favicon sits by the first header line (the site name, else
+                            // the host/meta line); with neither there is no header to join.
+                            if let Some(texture) = fav_tex
+                                && fav_slot > 0.0
+                                && let Some((first, _)) = lines.first()
+                            {
+                                let fav_y = words_top + (first.size().y - fav_size) / 2.0;
+                                let tile = kit::from_start(
+                                    kit::start_x(card, pad_in),
+                                    fav_y.max(words_top),
+                                    fav_size,
+                                    fav_size,
+                                );
+                                preview_paint_cover(ui, texture, tile, 4.0);
+                            }
+
+                            let mut text_y = words_top;
+                            for (galley, inset) in &lines {
+                                kit::draw_from_start(
+                                    ui,
+                                    galley.clone(),
+                                    kit::start_x(card, *inset),
+                                    text_y,
+                                );
+                                text_y += galley.size().y + line_gap;
+                            }
+
+                            // The action row under the words: browser, Download (files only),
+                            // copy, share, reload. Centres step 48 from inset 36, so five fit a
+                            // phone's inner width and mirror to the reading's start.
+                            let action_y = card.min.y + h - 4.0 - action_h / 2.0;
+                            let mut action_index = 0usize;
+                            let mut action_button = |ico: Ico,
+                                                     label: &str,
+                                                     id_suffix: &str,
+                                                     enabled: bool|
+                             -> egui::Response {
+                                let center = egui::pos2(
+                                    kit::start_x(card, 36.0 + action_index as f32 * 48.0),
+                                    action_y,
+                                );
+                                action_index += 1;
+                                let id = egui::Id::unique((own(id_suffix), "phone"));
+                                if enabled {
+                                    kit::icon_button(
+                                        ui,
+                                        center,
+                                        id,
+                                        ico,
+                                        label,
+                                        t.on_surface_variant,
+                                    )
+                                } else {
+                                    kit::icon_button_enabled(
+                                        ui,
+                                        center,
+                                        id,
+                                        ico,
+                                        label,
+                                        t.on_surface_variant,
+                                        t.outline,
+                                        false,
+                                    )
+                                }
+                            };
+
+                            let browser = action_button(
+                                Ico::Globe,
+                                // i18n: the phone preview card's button that opens the address in MDM's internal browser
+                                crate::i18n::t("Open in browser"),
+                                "file-info-preview-browser",
+                                browser_ok,
+                            );
+                            if browser.clicked() {
+                                open_browser = true;
+                            }
+
+                            if file_like {
+                                let download = action_button(
+                                    Ico::Download,
+                                    // i18n: the phone preview card's button that starts downloading the file the preview describes
+                                    crate::i18n::t("Start download"),
+                                    "file-info-preview-download",
+                                    download_ok,
+                                );
+                                if download.clicked() && download_ok {
+                                    card_start = true;
+                                    kit::haptic();
+                                }
+                            }
+
+                            let copy = action_button(
+                                Ico::Copy,
+                                // i18n: the phone's Add a link sheet: the preview card's button that copies the address
+                                crate::i18n::t("Copy link"),
+                                "file-info-preview-copy",
+                                true,
+                            );
+                            copy_link = copy.clicked();
+
+                            let share = action_button(
+                                Ico::Share,
+                                // i18n: the phone's Add a link sheet: the preview card's button that shares the address
+                                crate::i18n::t("Share link"),
+                                "file-info-preview-share",
+                                true,
+                            );
+                            share_link = share.clicked();
+
+                            let again = action_button(
+                                Ico::Retry,
+                                // i18n: the phone's Add a link sheet: the preview card's button that reads the page again
+                                crate::i18n::t("Reload"),
+                                "file-info-preview-reload",
+                                true,
+                            );
+                            reload = again.clicked();
+
+                            y += h + 8.0;
                         }
                         PagePreview::Unavailable { url } if *url == self.url => {
                             let h = 56.0;
@@ -3948,7 +4393,74 @@ impl FileInfo {
                             retry = r.clicked();
                             y += h + 8.0;
                         }
+                        PagePreview::Error { url, reason } if *url == self.url => {
+                            // Only a controlled `HTTP <code>` detail is shown; a raw network
+                            // message is never put on the card.
+                            let detail = preview_http_detail(reason);
+                            let text_w = (inner - 48.0).max(40.0);
+                            let message = kit::layout(
+                                ui,
+                                // i18n: the phone's Add a link sheet: the web page's preview failed to load (a server/network error other than a login refusal); a Retry button follows
+                                crate::i18n::t("Preview couldn't be loaded"),
+                                Type::BodyMedium.font(),
+                                t.on_surface_variant,
+                                text_w,
+                                2,
+                            );
+                            let detail_galley = detail.as_deref().map(|detail| {
+                                kit::layout(
+                                    ui,
+                                    &crate::i18n::isolate(detail),
+                                    Type::LabelMedium.font(),
+                                    t.on_surface_variant,
+                                    text_w,
+                                    1,
+                                )
+                            });
+                            let text_h = message.size().y
+                                + detail_galley
+                                    .as_ref()
+                                    .map(|g| 2.0 + g.size().y)
+                                    .unwrap_or(0.0);
+                            let h = (12.0 + text_h + 12.0).max(56.0);
+                            let card = winui::rect(at(pad, y, w, h));
+                            ui.painter().rect_filled(card, 12.0, t.container);
+                            let mut text_y = card.min.y + (h - text_h) / 2.0;
+                            kit::draw_from_start(
+                                ui,
+                                message.clone(),
+                                kit::start_x(card, 12.0),
+                                text_y,
+                            );
+                            text_y += message.size().y + 2.0;
+                            if let Some(detail) = &detail_galley {
+                                kit::draw_from_start(
+                                    ui,
+                                    detail.clone(),
+                                    kit::start_x(card, 12.0),
+                                    text_y,
+                                );
+                            }
+                            let retry_label = crate::i18n::t("Try again");
+                            let r = kit::icon_button(
+                                ui,
+                                egui::pos2(kit::end_x(card, 12.0 + 24.0), card.center().y),
+                                egui::Id::unique((own("file-info-preview-retry"), "phone")),
+                                Ico::Retry,
+                                retry_label,
+                                t.on_surface_variant,
+                            );
+                            retry = r.clicked();
+                            y += h + 8.0;
+                        }
                         _ => {}
+                    }
+                    if open_browser && let Some(browser_url) = phone_browser_url(self.url.as_str())
+                    {
+                        crate::phonebrowser::open(
+                            Some(browser_url.as_str()),
+                            crate::app::phone::BrowserEntry::Push,
+                        );
                     }
                     if copy_link {
                         crate::copy_text(ui.ctx(), self.url.to_string());
@@ -4126,7 +4638,7 @@ impl FileInfo {
                     Outcome::Closed
                 } else if !ready {
                     Outcome::Open
-                } else if start.clicked() {
+                } else if start.clicked() || card_start {
                     Outcome::Done(Start::Now)
                 } else if later.clicked() {
                     Outcome::Done(Start::Later)
@@ -10618,5 +11130,157 @@ mod tests {
         assert!(dialog_activates_on_open(Kind::Question));
         assert!(!dialog_activates_on_open(Kind::Notice { on_top: true }));
         assert!(!dialog_activates_on_open(Kind::Notice { on_top: false }));
+    }
+
+    // ---- Feature C: the phone link-preview card's pure helpers ----
+
+    fn preview_url() -> Url {
+        Url::parse("https://example.com/news/1").unwrap()
+    }
+
+    #[test]
+    fn preview_file_like_distinguishes_files_from_pages() {
+        let page = crate::phonepreview::Preview {
+            content_type: Some("text/html".into()),
+            ..Default::default()
+        };
+        assert!(!preview_is_file_like(&page));
+        let xhtml = crate::phonepreview::Preview {
+            content_type: Some("application/xhtml+xml".into()),
+            ..Default::default()
+        };
+        assert!(!preview_is_file_like(&xhtml));
+        // Parameters on the Content-Type do not stop HTML being recognized.
+        let page_params = crate::phonepreview::Preview {
+            content_type: Some("text/html; charset=utf-8".into()),
+            ..Default::default()
+        };
+        assert!(!preview_is_file_like(&page_params));
+        let pdf = crate::phonepreview::Preview {
+            content_type: Some("application/pdf".into()),
+            ..Default::default()
+        };
+        assert!(preview_is_file_like(&pdf));
+        // A header file name makes even an HTML-typed answer file-like (the server names a
+        // download), while a bare page with neither type nor name is not a file.
+        let named_html = crate::phonepreview::Preview {
+            content_type: Some("text/html".into()),
+            file_name: Some("report".into()),
+            ..Default::default()
+        };
+        assert!(preview_is_file_like(&named_html));
+        let named = crate::phonepreview::Preview {
+            file_name: Some("a.zip".into()),
+            ..Default::default()
+        };
+        assert!(preview_is_file_like(&named));
+        assert!(!preview_is_file_like(
+            &crate::phonepreview::Preview::default()
+        ));
+    }
+
+    #[test]
+    fn preview_meta_line_joins_host_kind_and_mime() {
+        let url = preview_url();
+        let web = crate::phonelink::Kind::WebPage.label();
+        let document = crate::phonelink::Kind::Document.label();
+        let video = crate::phonelink::Kind::Video.label();
+
+        let html = crate::phonepreview::Preview {
+            content_type: Some("text/html".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_meta_line(&url, &html).as_deref(),
+            Some(format!("example.com · {web} · text/html").as_str())
+        );
+
+        let pdf = crate::phonepreview::Preview {
+            content_type: Some("application/pdf".into()),
+            file_name: Some("report.pdf".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_meta_line(&url, &pdf).as_deref(),
+            Some(format!("example.com · {document} · application/pdf").as_str())
+        );
+
+        // No MIME and no file name: a web page, with no trailing separator.
+        let bare = crate::phonepreview::Preview::default();
+        assert_eq!(
+            preview_meta_line(&url, &bare).as_deref(),
+            Some(format!("example.com · {web}").as_str())
+        );
+
+        // A file name with no MIME selects the name's kind and adds no MIME segment.
+        let clip = crate::phonepreview::Preview {
+            file_name: Some("clip.mp4".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_meta_line(&url, &clip).as_deref(),
+            Some(format!("example.com · {video}").as_str())
+        );
+
+        // An address with no host has no meta line.
+        let no_host = Url::parse("file:///tmp/a").unwrap();
+        assert_eq!(preview_meta_line(&no_host, &html), None);
+    }
+
+    #[test]
+    fn preview_file_line_joins_name_and_known_size_only() {
+        assert_eq!(
+            preview_file_line(&crate::phonepreview::Preview::default()),
+            None
+        );
+        let name_only = crate::phonepreview::Preview {
+            file_name: Some("a.zip".into()),
+            ..Default::default()
+        };
+        assert_eq!(preview_file_line(&name_only).as_deref(), Some("a.zip"));
+        let size_only = crate::phonepreview::Preview {
+            content_length: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(preview_file_line(&size_only), Some(model::size(2048)));
+        let both = crate::phonepreview::Preview {
+            file_name: Some("a.zip".into()),
+            content_length: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(
+            preview_file_line(&both),
+            Some(format!("a.zip · {}", model::size(2048)))
+        );
+    }
+
+    #[test]
+    fn preview_title_prefers_page_then_shared_then_nothing() {
+        assert_eq!(preview_title(Some("Page"), Some("Shared")), Some("Page"));
+        assert_eq!(preview_title(None, Some("Shared")), Some("Shared"));
+        // A blank page title does not block the shared fallback.
+        assert_eq!(preview_title(Some("   "), Some("Shared")), Some("Shared"));
+        assert_eq!(preview_title(Some("Page"), Some("  ")), Some("Page"));
+        assert_eq!(preview_title(None, Some("  ")), None);
+        assert_eq!(preview_title(None, None), None);
+    }
+
+    #[test]
+    fn preview_http_detail_shows_only_a_numeric_status() {
+        assert_eq!(
+            preview_http_detail("HTTP 404").as_deref(),
+            Some(" (HTTP 404)")
+        );
+        assert_eq!(
+            preview_http_detail("HTTP 500").as_deref(),
+            Some(" (HTTP 500)")
+        );
+        assert_eq!(preview_http_detail("HTTP "), None);
+        assert_eq!(preview_http_detail("HTTP abc"), None);
+        // A status with trailing text is not the controlled pattern.
+        assert_eq!(preview_http_detail("HTTP 404 Not Found"), None);
+        assert_eq!(preview_http_detail("timed out"), None);
+        assert_eq!(preview_http_detail("too many redirects"), None);
+        assert_eq!(preview_http_detail("network error"), None);
     }
 }
