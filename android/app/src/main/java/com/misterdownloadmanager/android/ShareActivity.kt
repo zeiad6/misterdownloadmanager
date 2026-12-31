@@ -33,8 +33,8 @@ import androidx.core.view.WindowInsetsControllerCompat
  * passes the link to the one already running. What travels on is only the resolved shared text
  * (the text extra, or a clipboard-data text/URI fallback when that is blank) or the validated
  * web address — and, for Add to Downloads only, the subject/title and MIME type the sharing
- * app legitimately supplied with it, for the dialog's fallback use (see [ShareMeta]). No
- * stream and no other extra travels on.
+ * app legitimately supplied with it, passed on as metadata to the dialog (the title is its
+ * fallback title; see [ShareMeta]). No stream and no other extra travels on.
  */
 class ShareActivity : AppCompatActivity() {
     private lateinit var k: Tokens
@@ -244,15 +244,15 @@ class ShareActivity : AppCompatActivity() {
      * MDM's Add link for the shared text: the app's own Share handling (MainActivity.links),
      * which opens the Download File Info for confirmation — nothing downloads on its own. The
      * sharing app's subject/title travel on only when it actually supplied them (blank ones
-     * are dropped), and its MIME type only when it validated ([ShareMeta.mime]); otherwise
-     * the intent is, as before, text/plain. No stream or other extra is forwarded.
+     * are dropped), and its MIME type only when it validated ([ShareMeta.mime]); no type is
+     * set when it did not, so nothing is defaulted. No stream or other extra is forwarded.
      */
     private fun addToDownloads(text: String, subject: String?, title: String?, mime: String?) {
         val i = Intent(this, MainActivity::class.java)
             .setAction(Intent.ACTION_SEND)
-            .setType(mime ?: "text/plain")
             .putExtra(Intent.EXTRA_TEXT, text)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (mime != null) i.setType(mime)
         if (!subject.isNullOrBlank()) i.putExtra(Intent.EXTRA_SUBJECT, subject)
         if (!title.isNullOrBlank()) i.putExtra(Intent.EXTRA_TITLE, title)
         launch(i)

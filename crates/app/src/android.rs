@@ -1112,7 +1112,8 @@ pub fn links_given(text: &str) {
 /// Text another app shared to MDM (`MainActivity`'s ACTION_SEND), with the metadata the sharing
 /// app supplied with it (`subject` = EXTRA_SUBJECT, `title` = EXTRA_TITLE, `mime` = the intent's
 /// type): each link in `text` goes to the app as [`links_given`] gives one, carrying that
-/// metadata on its command for the Download File Info dialog to fall back on. Nothing is
+/// metadata on its command for the Download File Info dialog (the title as its fallback
+/// title; the MIME kept on the command, never used as the expected download type). Nothing is
 /// fabricated — what is absent, blank or implausible stays unset — and nothing starts on its
 /// own: the dialog still asks, as for every handed-over link.
 pub fn share_given(text: &str, subject: Option<&str>, title: Option<&str>, mime: Option<&str>) {

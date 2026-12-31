@@ -60,9 +60,9 @@ ClipData item's text or URI.
 For **Add to Downloads**, the sharing app's subject and title (the subject preferred) and its
 validated MIME type are passed on to MDM's **Add link**: the title is only a fallback when the
 page states no title of its own, the MIME type is validated (`token/token`, lowercased, at
-most 100 characters) and never defaulted (otherwise the intent keeps `text/plain`); blank or
-implausible values are ignored, nothing is invented, and no stream or other extra travels
-on. MDM never downloads automatically; you confirm in Add link.
+most 100 characters) and never defaulted (no type is set when the sharing app supplied none);
+blank or implausible values are ignored, nothing is invented, and no stream or other extra
+travels on. MDM never downloads automatically; you confirm in Add link.
 
 ## A link's preview in Add link
 
